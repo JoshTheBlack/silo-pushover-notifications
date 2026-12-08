@@ -227,6 +227,7 @@
     { id: "keys", label: "Silo API keys", sub: "Scoped keys the plugin uses to read from Silo.", admin: true },
   ];
   const ALERT_GROUPS = [
+    { key: "requests", title: "Requests and library" },
     { key: "playback", title: "Playback" },
     { key: "watchdog", title: "Watchdog" },
     { key: "server", title: "Server problems" },
@@ -499,6 +500,7 @@
           <div class="field"><span class="lbl">Check</span>
             <span class="inline"><button class="btn" type="button" id="checkBtn">Check key</button><span class="help" id="checkMsg" role="status" aria-live="polite"></span></span></div>
         </div>
+        <span class="help">You can also add Pushover in Silo's own notification settings, on any Silo app. With the same user key there and here, each notification comes once; this page keeps the wording, season grouping and quiet hours.</span>
       </section>
       <section class="card">
         <h2>Delivery</h2>
@@ -876,7 +878,7 @@
 
   function draftFrom(settings) {
     const d = JSON.parse(JSON.stringify(settings));
-    d.limits = { user_streams: 0, server_streams: 0, bandwidth_mbps: 0, bandwidth_remote_only: false, disk_pct: 0, memory_pct: 0, ...(d.limits || {}) };
+    d.limits = { user_streams: 0, server_streams: 0, bandwidth_mbps: 0, bandwidth_remote_only: false, disk_pct: 0, memory_pct: 0, cpu_pct: 0, ...(d.limits || {}) };
     d.filters.libraries = d.filters.libraries || [];
     d.digest = { day: 0, hour: 18, ...(d.digest || {}) };
     d.attach_poster = !!d.attach_poster;
@@ -957,7 +959,7 @@
       const editing = types.find((t) => t.key === openAlert);
       return `<section class="card" data-group="${g.key}">
         <div class="cardHead"><h2>${esc(g.title)}</h2><span class="help">${onCount} of ${switchable.length} on</span></div>
-        ${g.key === "scheduled" ? `<span class="help">Need scheduling in Silo: see Extras.</span>` : ""}
+        ${g.key === "requests" ? `<span class="help">Checked every minute with the read-only Silo key.</span>` : ""}
         <div class="tiles">${types.map(renderTile).join("")}</div>
         ${editing ? renderAlertEditor(editing) : ""}
       </section>`;
@@ -983,7 +985,7 @@
 
   function limitRow(t, lim, id) {
     const v = adminDraft.limits[lim.key];
-    const short = { user_streams: "More than", server_streams: "More than", bandwidth_mbps: "Over", disk_pct: "Disk over", memory_pct: "Memory over" }[lim.key] || lim.label;
+    const short = { user_streams: "More than", server_streams: "More than", bandwidth_mbps: "Over", disk_pct: "Disk over", memory_pct: "Memory over", cpu_pct: "CPU over" }[lim.key] || lim.label;
     const unit = lim.unit.replace(/^% full$/, "%");
     return `<label class="inline">${esc(short)}<input type="number" class="num" id="${id}_${esc(lim.key)}" data-limit="${esc(lim.key)}" min="1" max="${esc(lim.max)}" step="1" inputmode="numeric" value="${esc(v || "")}"${lim.optional ? ` placeholder="off"` : ""} aria-label="${esc(lim.label)}">${esc(unit)}</label>`;
   }
@@ -1183,20 +1185,17 @@
       </section>
       <section class="card">
         <h2>Scheduled tasks</h2>
-        <span class="help">The health check and weekly digest only run once Silo schedules them.</span>
+        <span class="help">Silo runs them on their own schedule: the request and library watch every minute, the health check every 5 minutes and the weekly digest every hour (each admin picks their own digest day and hour on the Alerts tab). Nothing to set up.</span>
         <details>
-          <summary>How to schedule them</summary>
+          <summary>Changing a schedule</summary>
           <ol class="help">
-            <li>Open <strong>Admin &gt; Plugins</strong> › Pushover Notifications › scheduled tasks.</li>
-            <li>Set <strong>Pushover server health check</strong> to every 5 minutes and <strong>Pushover weekly digest</strong> to every 1 hour (each admin picks their own digest day and hour on the Alerts tab).</li>
-            <li><strong>Restart Silo.</strong> Schedule changes take effect after a restart.</li>
+            <li>Open <strong>Admin &gt; Plugins</strong> › Pushover Notifications › scheduled tasks. A schedule you set there replaces the default.</li>
+            <li>Keep the weekly digest hourly: it sends in each admin's chosen hour. A slower watch means later request alerts.</li>
+            <li>If the new schedule doesn't take, <strong>Restart Silo</strong>.</li>
           </ol>
           <span class="help">Or with an admin API key (ID = this plugin's installation number):</span>
-          <pre>PUT /api/v2/admin/plugins/installations/ID/task-bindings/health_check
-{"enabled": true, "trigger": {"type": "interval", "interval_ms": 300000}}
-
-PUT /api/v2/admin/plugins/installations/ID/task-bindings/weekly_digest
-{"enabled": true, "trigger": {"type": "interval", "interval_ms": 3600000}}</pre>
+          <pre>PUT /api/v2/admin/plugins/installations/ID/task-bindings/server_watch
+{"enabled": true, "trigger": {"type": "interval", "interval_ms": 60000}}</pre>
         </details>
       </section>
       ${adminData.configured ? `<div class="dangerZone"><button class="btn ghost danger" type="button" id="adminRemove">Turn off and forget my admin alerts</button></div>` : ""}

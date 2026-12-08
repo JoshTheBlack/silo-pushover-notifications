@@ -20,6 +20,7 @@ import (
 	"unicode/utf8"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
+	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/httproute"
 )
 
 // The stop-stream page lets an acting admin see live streams and stop one,
@@ -219,7 +220,7 @@ func serveStopPage(req *pluginv1.HandleHTTPRequest) *pluginv1.HandleHTTPResponse
 	}
 	// Silo only lets acting admins through (route access "admin"); check
 	// again so the page never shows to anyone else.
-	if uid, _ := strconv.Atoi(header(req, "X-Silo-User-Id")); uid <= 0 || header(req, "X-Silo-User-Role") != "admin" {
+	if who, ok := httproute.ViewerOf(req); !ok || !who.Admin {
 		return &pluginv1.HandleHTTPResponse{
 			StatusCode: http.StatusForbidden,
 			Headers:    map[string]string{"Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store"},
@@ -339,11 +340,12 @@ const controlKeyFix = " Set it up again from the Silo keys section of the Pushov
 // handleStopSession is POST /api/admin/sessions/{id}/stop. serveAPI has
 // already checked that the body is JSON.
 func (p *Plugin) handleStopSession(ctx context.Context, req *pluginv1.HandleHTTPRequest, sessionID string) *pluginv1.HandleHTTPResponse {
-	userID, _ := strconv.Atoi(header(req, "X-Silo-User-Id"))
-	if userID <= 0 {
+	who, ok := httproute.ViewerOf(req)
+	if !ok {
 		return errorResponse(apiErr(http.StatusUnauthorized, "unauthenticated", "Your session for this page has expired. Open Pushover from the Silo sidebar again."))
 	}
-	if header(req, "X-Silo-User-Role") != "admin" {
+	userID := who.UserID
+	if !who.Admin {
 		return errorResponse(apiErr(http.StatusForbidden, "forbidden", "Only a server admin, signed in to their primary profile, can stop streams."))
 	}
 	var in stopInput

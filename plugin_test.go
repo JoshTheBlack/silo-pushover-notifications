@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -178,6 +179,14 @@ type harness struct {
 	static map[string]any
 	// lastQuery is the query string of the last request to each path.
 	lastQuery map[string]string
+	// requests is the admin request queue (MediaRequest rows, any order);
+	// requestEvents each request's history, newest first; added the catalog
+	// items the recently-added listing answers with; history the playback
+	// history entries by session ID.
+	requests      []map[string]any
+	requestEvents map[string][]map[string]any
+	added         []map[string]any
+	history       map[string]map[string]any
 }
 
 type fakeAccount struct {
@@ -212,7 +221,7 @@ func newHarness(t *testing.T) *harness {
 
 	slowPoster := make(chan struct{})
 	h := &harness{pushover: fp, pushURL: pushoverSrv.URL, userCalls: map[string]int{}, devices: map[string][]string{},
-		ips: map[string][]map[string]any{}, catalog: map[string][]string{}, calls: map[string]int{}, failPaths: map[string]bool{}, static: map[string]any{}, lastQuery: map[string]string{}, accounts: map[string]fakeAccount{
+		ips: map[string][]map[string]any{}, catalog: map[string][]string{}, calls: map[string]int{}, failPaths: map[string]bool{}, static: map[string]any{}, lastQuery: map[string]string{}, requestEvents: map[string][]map[string]any{}, history: map[string]map[string]any{}, accounts: map[string]fakeAccount{
 			"7":  {"josh", "admin", true},
 			"9":  {"sam", "admin", true},
 			"12": {"alice", "user", true},
@@ -258,6 +267,41 @@ func newHarness(t *testing.T) *harness {
 		case r.URL.Path == "/api/v2/admin/sessions":
 			h.siloMu.Lock()
 			items := append([]map[string]any{}, h.live...)
+			h.siloMu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": items, "page": map[string]any{"has_more": false}})
+		case r.URL.Path == "/api/v2/admin/requests":
+			h.siloMu.Lock()
+			items := h.requestView(r.URL.Query().Get("view"))
+			h.siloMu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": items, "page": map[string]any{"has_more": false}})
+		case strings.HasPrefix(r.URL.Path, "/api/v2/admin/requests/") && strings.HasSuffix(r.URL.Path, "/events"):
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v2/admin/requests/"), "/events")
+			h.siloMu.Lock()
+			events, ok := h.requestEvents[id]
+			h.siloMu.Unlock()
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": events})
+		case strings.HasPrefix(r.URL.Path, "/api/v2/admin/playback-history/"):
+			h.siloMu.Lock()
+			entry, ok := h.history[strings.TrimPrefix(r.URL.Path, "/api/v2/admin/playback-history/")]
+			h.siloMu.Unlock()
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(entry)
+		case r.URL.Path == "/api/v2/admin/catalog/items" && r.URL.Query().Get("added_after") != "":
+			since, _ := time.Parse(time.RFC3339Nano, r.URL.Query().Get("added_after"))
+			h.siloMu.Lock()
+			items := []map[string]any{}
+			for _, it := range h.added {
+				if at, _ := time.Parse(time.RFC3339Nano, it["added_at"].(string)); !at.Before(since) {
+					items = append(items, it)
+				}
+			}
 			h.siloMu.Unlock()
 			_ = json.NewEncoder(w).Encode(map[string]any{"items": items, "page": map[string]any{"has_more": false}})
 		case r.URL.Path == "/api/v2/admin/catalog/items":
@@ -321,6 +365,30 @@ func newHarness(t *testing.T) *harness {
 	h.routes = &routesServer{plugin: h.plugin}
 	h.events = &eventServer{plugin: h.plugin}
 	return h
+}
+
+// requestView is the fake request queue as one admin view lists it, newest
+// first. The caller holds h.siloMu.
+func (h *harness) requestView(view string) []map[string]any {
+	items := []map[string]any{}
+	for _, r := range h.requests {
+		status, outcome := r["status"], r["outcome"]
+		switch view {
+		case "needs_approval":
+			if status != "pending" || outcome != "active" {
+				continue
+			}
+		case "in_progress":
+			if (status != "approved" && status != "queued" && status != "downloading") || outcome != "active" {
+				continue
+			}
+		}
+		items = append(items, r)
+	}
+	slices.SortFunc(items, func(a, b map[string]any) int {
+		return strings.Compare(b["created_at"].(string), a["created_at"].(string))
+	})
+	return items
 }
 
 // newPlugin builds a plugin process wired to the harness's fakes. Several

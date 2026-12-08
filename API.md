@@ -160,17 +160,20 @@ Returns:
 | `alerts` | Per alert key: `enabled`, `title`, `message`, optional `sound`, `priority` (-2 to 2; 2 is emergency) |
 | `filters` | `ignore_users` (account IDs), `only_remote`, `only_transcodes`, `media_types`, `libraries` (library IDs) |
 | `noise` | `mode` (`every`, `cooldown`, `binge`) and `window_minutes` (1 to 1440) |
-| `limits` | `user_streams`, `server_streams`, `bandwidth_mbps`, `bandwidth_remote_only`, `disk_pct`, `memory_pct` (0 = off for the last two) |
+| `limits` | `user_streams`, `server_streams`, `bandwidth_mbps`, `bandwidth_remote_only`, `disk_pct`, `memory_pct`, `cpu_pct` (0 = off for the last three) |
 | `quiet` | Deprecated. Admin alerts follow the quiet hours of the admin's profile; this is used only while that profile has none, and the plugin moves it to the profile the next time you `GET` these settings |
 | `time_zone` | IANA name for the digest schedule; empty on `PUT` keeps the saved one |
 | `digest` | `day` (0 = Sunday) and `hour` (0 to 23), in `time_zone` |
-| `attach_poster` | Posters on playback alerts |
-| `silo_link` | "Open in Silo" link to `/admin/activity` on stream alerts |
+| `attach_poster` | Posters on playback, request and recently-added alerts |
+| `silo_link` | "Open in Silo" link: `/admin/activity` on stream alerts, `/admin/requests` or the item on request alerts, `/admin/issues` on problem reports |
 
 Alert keys: `stream.started`, `stream.paused` (pause and resume),
 `stream.stopped`, `playback.failed`, `streams.user`, `streams.server`,
 `bandwidth`, `device.new`, `ip.new`, `scan.failed`, `job.failed`, `health`,
-`health.recovered`, `digest.weekly`.
+`health.recovered`, `digest.weekly`, and, from the request and library watch
+task, `request.new`, `request.failed`, `request.done`, `issues.new` and
+`library.added`. Each alert type's `group` is `requests`, `playback`,
+`watchdog`, `server` or `scheduled`.
 
 ### `PUT api/admin/alerts`
 
@@ -236,5 +239,16 @@ Server-wide settings (the shared Pushover app token, public URL override and
 the two Silo keys) are Silo plugin config: read them with
 `GET /api/v2/admin/plugins/installations` (secrets show only as set or not)
 and change them in Admin > Plugins or with
-`PUT /api/v2/admin/plugins/installations/{id}/config`. Scheduled task
-schedules use `PUT /api/v2/admin/plugins/installations/{id}/task-bindings/{capability_id}`.
+`PUT /api/v2/admin/plugins/installations/{id}/config`. The scheduled tasks
+(`server_watch` every minute, `health_check` every 5 minutes, `weekly_digest`
+every hour) run on those defaults; to change one use
+`PUT /api/v2/admin/plugins/installations/{id}/task-bindings/{capability_id}`.
+
+The Pushover notification destination (capability `pushover`,
+`notification_channel.v1`) is managed through Silo's own API:
+`GET/POST /api/v2/notifications/plugin-destinations`,
+`PUT/DELETE /api/v2/notifications/plugin-destinations/{id}` and
+`POST /api/v2/notifications/plugin-destinations/{id}/test`. Its settings are
+`user_key` (required), `app_token` (secret, optional), `device`, `sound`
+(`default` or a Pushover sound), `priority` (`-2` to `1`, as a string) and
+`attach_poster`.

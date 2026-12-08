@@ -14,6 +14,7 @@ import (
 	"time"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
+	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/httproute"
 )
 
 // Key setup lets an acting admin give the plugin its scoped Silo keys from
@@ -96,13 +97,14 @@ type keySetupResult struct {
 // handleKeySetup is POST /api/admin/key-setup. serveAPI has already checked
 // that the body is JSON.
 func (p *Plugin) handleKeySetup(ctx context.Context, req *pluginv1.HandleHTTPRequest) *pluginv1.HandleHTTPResponse {
-	userID, _ := strconv.Atoi(header(req, "X-Silo-User-Id"))
-	if userID <= 0 {
+	who, ok := httproute.ViewerOf(req)
+	if !ok {
 		return errorResponse(apiErr(http.StatusUnauthorized, "unauthenticated", "Your session for this page has expired. Open Pushover from the Silo sidebar again."))
 	}
-	// Silo's proxy sets this to "admin" only for an admin account on its
+	userID := who.UserID
+	// Silo's proxy sets the admin role only for an admin account on its
 	// primary profile.
-	if header(req, "X-Silo-User-Role") != "admin" {
+	if !who.Admin {
 		return errorResponse(apiErr(http.StatusForbidden, "forbidden", "Only a server admin, signed in to their primary profile, can set up Silo keys."))
 	}
 	var in keySetupInput

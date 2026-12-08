@@ -706,8 +706,8 @@ func TestWatchdogSettingsEndpoints(t *testing.T) {
 
 // Why a start isn't direct play comes from Silo's session list (the event's
 // row doesn't carry adaptation_reasons) and is the stream-started alert's
-// last line. A direct play doesn't look it up, and a failed lookup still
-// sends the alert.
+// last line. A direct play says no reasons even when the row lists some, and
+// a failed lookup still sends the alert.
 func TestStreamStartedSaysWhyItTranscodes(t *testing.T) {
 	h := newHarness(t)
 	h.optInAdmin(t, 7, "p1", testUserKey, onlyAlerts(alertStreamStarted))
@@ -720,9 +720,10 @@ func TestStreamStartedSaysWhyItTranscodes(t *testing.T) {
 
 	h2 := newHarness(t)
 	h2.optInAdmin(t, 7, "p1", testUserKey, onlyAlerts(alertStreamStarted))
+	h2.setLive(liveRow(t, "session_started", map[string]any{"play_method": "direct", "effective_play_method": "direct", "adaptation_reasons": []any{"quality_selected"}}))
 	h2.mustHandle(t, sessionEvent(t, eventSessionStarted, "e1", "session_started", withRow(map[string]any{"play_method": "direct", "effective_play_method": "direct"})))
-	if n := h2.callsTo("/api/v2/admin/sessions"); n != 0 {
-		t.Fatalf("a direct play looked up its reasons %d times", n)
+	if got := h2.sentTo(testUserKey); len(got) != 1 || strings.Contains(got[0].Get("message"), "Quality chosen") {
+		t.Fatalf("a direct play sent %v", got)
 	}
 
 	h3 := newHarness(t)

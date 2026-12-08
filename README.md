@@ -2,8 +2,10 @@
 
 A [Silo](https://github.com/Silo-Server/silo-server) plugin that sends notifications to [Pushover](https://pushover.net).
 
-- **Every profile:** new episodes and request updates go to the profile's own Pushover account, with its own device, sound, priority, wording and quiet hours.
-- **Admins (opt-in):** stream started, paused, resumed and stopped; playback failures; too many streams; bandwidth limits; new devices and IP addresses; failed scans and jobs; a server health check; and a weekly digest. There is also a Live streams page for stopping streams.
+- **Every profile:** new episodes, request updates, watchlist arrivals and replies to problem reports go to the profile's own Pushover account, with its own device, sound, priority, wording and quiet hours. Pushover can also be added as a destination in Silo's own notification settings, from any Silo app.
+- **Admins (opt-in):** new media requests (who asked, and whether they need approval), failed and completed requests, new problem reports and a "recently added" summary; stream started, paused, resumed and stopped; playback failures; too many streams; bandwidth limits; new devices and IP addresses; failed scans and jobs; a server health check (nodes and their GPUs, restart, database, disks, memory, CPU and out-of-memory kills); and a weekly digest. There is also a Live streams page for stopping streams.
+
+Needs a Silo server built on plugin SDK v0.35 or later (for the notification destination and the tasks' default schedules).
 
 Runs on Linux (amd64, arm64) and macOS (arm64).
 
@@ -35,6 +37,7 @@ The plugin's setup steps are shown on its Admin > Plugins page in Silo. In short
 1. Optionally paste a shared Pushover application token into the plugin's settings.
 2. Each profile opens **Apps > Pushover** and adds their Pushover user key.
 3. Admins who want admin alerts create a scoped key under **Admin > API Keys** with `admin:monitor:read` (and `admin:sessions:control` to stop streams) and paste it into the **Silo API keys** tab. A full-access key works too: the plugin uses it once to create the scoped keys, then revokes it.
+4. The scheduled tasks run on their own (request and library watch every minute, health check every 5 minutes, weekly digest every hour). Change a schedule under **Admin > Plugins** if you want.
 
 ## API
 

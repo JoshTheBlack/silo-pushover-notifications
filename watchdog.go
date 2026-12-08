@@ -17,6 +17,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/events"
 	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/runtimehost"
 )
 
@@ -894,27 +895,13 @@ const (
 
 func isServerEvent(name string) bool { return name == eventScanFailed || name == eventJobFailed }
 
-// scanRun is a scan.* payload (silo-server internal/events ScanRun).
-type scanRun struct {
-	ID           string     `json:"id"`
-	LibraryID    int        `json:"library_id"`
-	Mode         string     `json:"mode"`
-	Path         string     `json:"path"`
-	Trigger      string     `json:"trigger"`
-	Status       string     `json:"status"`
-	CompletedAt  *time.Time `json:"completed_at"`
-	ErrorMessage string     `json:"error_message"`
-}
+// scanRun is a scan.* payload, in the SDK's public shape. Every identifier is
+// a string there: the host turns Silo's numeric library ID into one
+// (silo-server #4559), which the plugin's own int field couldn't decode.
+type scanRun = events.ScanEvent
 
-// adminJob is a job.* payload (silo-server models.AdminJob).
-type adminJob struct {
-	ID           string     `json:"id"`
-	JobType      string     `json:"job_type"`
-	Status       string     `json:"status"`
-	Message      string     `json:"message"`
-	ErrorMessage string     `json:"error_message"`
-	CompletedAt  *time.Time `json:"completed_at"`
-}
+// adminJob is a job.* payload, in the SDK's public shape.
+type adminJob = events.JobEvent
 
 // serverAlert is a scan or job failure, ready for its recipients.
 type serverAlert struct {
@@ -939,7 +926,7 @@ func parseServerEvent(eventID, name string, raw []byte, now time.Time) (serverAl
 	switch name {
 	case eventScanFailed:
 		var run scanRun
-		if json.Unmarshal(raw, &run) != nil || (run.ID == "" && run.LibraryID == 0) {
+		if json.Unmarshal(stringIDs(raw), &run) != nil || (run.ID == "" && run.LibraryID == "") {
 			return a, false
 		}
 		a.kind, a.key, a.scan = alertScanFailed, idKey(run.ID), &run
@@ -948,7 +935,7 @@ func parseServerEvent(eventID, name string, raw []byte, now time.Time) (serverAl
 		}
 	case eventJobFailed:
 		var job adminJob
-		if json.Unmarshal(raw, &job) != nil || (job.ID == "" && job.JobType == "") {
+		if json.Unmarshal(stringIDs(raw), &job) != nil || (job.ID == "" && job.JobType == "") {
 			return a, false
 		}
 		a.kind, a.key, a.job = alertJobFailed, idKey(job.ID), &job
@@ -965,8 +952,8 @@ func parseServerEvent(eventID, name string, raw []byte, now time.Time) (serverAl
 func (p *Plugin) serverAlertVars(ctx context.Context, a serverAlert) map[string]string {
 	if run := a.scan; run != nil {
 		library := ""
-		if run.LibraryID > 0 {
-			library = p.libraryName(ctx, strconv.Itoa(run.LibraryID))
+		if run.LibraryID != "" {
+			library = p.libraryName(ctx, run.LibraryID)
 		}
 		scan := "Scan"
 		if run.Mode != "" {
@@ -1124,4 +1111,30 @@ func (p *Plugin) libraryName(ctx context.Context, id string) string {
 		}
 	}
 	return ""
+}
+
+// stringIDs rewrites a payload's numeric identifiers ("id" and "*_id" at the
+// top level) as strings, the shape the SDK's payload types use. Current hosts
+// already send strings; hosts before silo-server #4559 sent some as numbers.
+func stringIDs(raw []byte) []byte {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil {
+		return raw
+	}
+	changed := false
+	for key, value := range fields {
+		if (key != "id" && !strings.HasSuffix(key, "_id")) || len(value) == 0 || (value[0] != '-' && (value[0] < '0' || value[0] > '9')) {
+			continue
+		}
+		quoted, _ := json.Marshal(string(value))
+		fields[key], changed = quoted, true
+	}
+	if !changed {
+		return raw
+	}
+	out, err := json.Marshal(fields)
+	if err != nil {
+		return raw
+	}
+	return out
 }

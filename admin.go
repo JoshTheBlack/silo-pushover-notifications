@@ -282,6 +282,8 @@ type AdminLimits struct {
 	// than DiskPct full, or memory use over MemoryPct. Zero skips that check.
 	DiskPct   int `json:"disk_pct"`
 	MemoryPct int `json:"memory_pct"`
+	// CPUPct: the health check reports CPU busier than this. Zero skips it.
+	CPUPct int `json:"cpu_pct"`
 }
 
 const (
@@ -368,7 +370,7 @@ func (s *AdminSettings) anyEnabled() bool {
 // scheduled task) is switched on, which is when the plugin tracks sessions.
 func (s *AdminSettings) wantsEvents() bool {
 	for _, t := range adminAlertTypes {
-		if t.Group != groupScheduled && s.alert(t.Key).Enabled {
+		if !isTaskGroup(t.Group) && s.alert(t.Key).Enabled {
 			return true
 		}
 	}
@@ -491,6 +493,7 @@ func applyAdminInput(userID int, profileID, username string, in adminInput) (*Ad
 		{alertBandwidth, in.Limits.BandwidthMbps, maxBandwidthMbps, false, &s.Limits.BandwidthMbps},
 		{alertHealth, in.Limits.DiskPct, maxPercentLimit, true, &s.Limits.DiskPct},
 		{alertHealth, in.Limits.MemoryPct, maxPercentLimit, true, &s.Limits.MemoryPct},
+		{alertHealth, in.Limits.CPUPct, maxPercentLimit, true, &s.Limits.CPUPct},
 	} {
 		t, _ := adminAlertTypeByKey(l.kind)
 		switch {
@@ -648,23 +651,29 @@ func (s *adminStore) mutate(ctx context.Context, userID int, next *AdminSettings
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	key := adminBucketKey(userID)
-	bucket, err := s.readBucket(ctx, key)
+	var bucket map[string]*AdminSettings
+	err := updateState(ctx, s.state, key, func(raw []byte, found bool) ([]byte, error) {
+		bucket = map[string]*AdminSettings{}
+		if found {
+			if err := json.Unmarshal(raw, &bucket); err != nil {
+				return nil, fmt.Errorf("decode admin settings bucket %s: %w", key, err)
+			}
+		}
+		if next == nil {
+			delete(bucket, strconv.Itoa(userID))
+		} else {
+			bucket[strconv.Itoa(userID)] = next
+		}
+		out, err := json.Marshal(bucket)
+		if err != nil {
+			return nil, err
+		}
+		if len(out) > runtimehost.MaxInstanceStateValueBytes {
+			return nil, errors.New("too many admins are configured to store another one")
+		}
+		return out, nil
+	})
 	if err != nil {
-		return err
-	}
-	if next == nil {
-		delete(bucket, strconv.Itoa(userID))
-	} else {
-		bucket[strconv.Itoa(userID)] = next
-	}
-	raw, err := json.Marshal(bucket)
-	if err != nil {
-		return err
-	}
-	if len(raw) > runtimehost.MaxInstanceStateValueBytes {
-		return errors.New("too many admins are configured to store another one")
-	}
-	if err := s.state.Write(ctx, key, raw); err != nil {
 		return err
 	}
 	// Refresh this bucket's admins in the cache, if there is one.

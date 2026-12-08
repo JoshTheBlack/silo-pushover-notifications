@@ -134,17 +134,17 @@ func TestManifestDeclaresScheduledTasks(t *testing.T) {
 			got[c.GetId()] = c.GetDisplayName()
 		}
 	}
-	if len(got) != 2 || got[capHealthCheck] == "" || got[capWeeklyDigest] == "" {
+	if len(got) != 3 || got[capHealthCheck] == "" || got[capWeeklyDigest] == "" || got[capServerWatch] == "" {
 		t.Fatalf("scheduled task capabilities = %v", got)
 	}
+	// The tasks have default schedules, so setup only explains changing them.
 	setup := manifest.GetPresentation().GetSetupMarkdown()
-	for _, want := range []string{"task-bindings/{capability_id}", "interval_ms", "weekly", "Admin > Plugins", "restart"} {
+	for _, want := range []string{"every minute", "every 5 minutes", "every hour", "Admin > Plugins"} {
 		if !strings.Contains(setup, want) {
 			t.Errorf("setup text doesn't mention %q", want)
 		}
 	}
-	// The page explains the same steps.
-	for _, want := range []string{"task-bindings/health_check", "task-bindings/weekly_digest", "Restart Silo", "Admin &gt; Plugins"} {
+	for _, want := range []string{"task-bindings/server_watch", "Restart Silo", "Admin &gt; Plugins", "Nothing to set up"} {
 		if !strings.Contains(string(indexHTML), want) {
 			t.Errorf("the page doesn't mention %q", want)
 		}
@@ -733,7 +733,7 @@ func TestAdminSettingsCoverScheduledAlerts(t *testing.T) {
 		t.Fatalf("groups: %v %v %v", health, recovered, digest)
 	}
 	limits := health["limits"].([]any)
-	if len(limits) != 2 || limits[0].(map[string]any)["key"] != "disk_pct" || limits[0].(map[string]any)["optional"] != true || limits[1].(map[string]any)["key"] != "memory_pct" {
+	if len(limits) != 3 || limits[2].(map[string]any)["key"] != "cpu_pct" || limits[0].(map[string]any)["key"] != "disk_pct" || limits[0].(map[string]any)["optional"] != true || limits[1].(map[string]any)["key"] != "memory_pct" {
 		t.Fatalf("health limits = %v", limits)
 	}
 	if lim := byKey[alertBandwidth]["limits"].([]any); len(lim) != 1 || lim[0].(map[string]any)["optional"] != nil {

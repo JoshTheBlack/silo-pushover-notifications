@@ -770,9 +770,12 @@ func TestDigestScheduleSettings(t *testing.T) {
 }
 
 func TestSetupTextSaysHourlyDigest(t *testing.T) {
+	if !strings.Contains(string(manifestJSON), "3600000") {
+		t.Error("the manifest doesn't give the digest its 1 hour default")
+	}
 	for name, text := range map[string]string{"manifest": string(manifestJSON), "page": string(indexHTML)} {
-		if !strings.Contains(text, "3600000") {
-			t.Errorf("the %s doesn't give the 1 hour interval for the digest", name)
+		if !strings.Contains(text, "hourly") {
+			t.Errorf("the %s doesn't say to keep the digest hourly", name)
 		}
 		if strings.Contains(text, `"day_of_week"`) || strings.Contains(text, `\"day_of_week\"`) {
 			t.Errorf("the %s still tells admins to bind the digest with a weekly trigger", name)

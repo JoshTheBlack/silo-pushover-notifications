@@ -204,7 +204,7 @@
       },
       "Option": { "type": "object", "properties": { "value": { "type": "string" }, "label": { "type": "string" } } },
       "NotificationTypeKey": { "type": "string", "enum": ["episode.available", "request.approved", "request.declined", "request.fulfilled", "watchlist.available", "other"] },
-      "AlertKey": { "type": "string", "enum": ["stream.started", "stream.paused", "stream.stopped", "playback.failed", "streams.user", "streams.server", "bandwidth", "device.new", "ip.new", "scan.failed", "job.failed", "health", "health.recovered", "digest.weekly"] },
+      "AlertKey": { "type": "string", "enum": ["stream.started", "stream.paused", "stream.stopped", "playback.failed", "streams.user", "streams.server", "bandwidth", "device.new", "ip.new", "scan.failed", "job.failed", "health", "health.recovered", "digest.weekly", "request.new", "request.failed", "request.done", "issues.new", "library.added"] },
       "Priority": { "type": "integer", "minimum": -2, "maximum": 1, "description": "-2 lowest, -1 low (no sound), 0 normal, 1 high" },
       "AlertPriority": { "type": "integer", "minimum": -2, "maximum": 2, "description": "As Priority, plus 2: emergency, repeats every 60 s for up to an hour until acknowledged" },
       "QuietHours": {
@@ -303,11 +303,12 @@
             "user_streams": { "type": "integer" }, "server_streams": { "type": "integer" }, "bandwidth_mbps": { "type": "integer" },
             "bandwidth_remote_only": { "type": "boolean" },
             "disk_pct": { "type": "integer", "minimum": 0, "maximum": 99, "description": "0 is off" },
-            "memory_pct": { "type": "integer", "minimum": 0, "maximum": 99, "description": "0 is off" } } },
+            "memory_pct": { "type": "integer", "minimum": 0, "maximum": 99, "description": "0 is off" },
+            "cpu_pct": { "type": "integer", "minimum": 0, "maximum": 99, "description": "0 is off" } } },
           "quiet": { "$ref": "#/components/schemas/QuietHours", "description": "Deprecated: admin alerts follow the quiet hours of the admin's profile. Used only while that profile has none." },
           "time_zone": { "type": "string", "description": "IANA name for the digest schedule; empty on save keeps the saved one" },
           "digest": { "type": "object", "properties": { "day": { "type": "integer", "minimum": 0, "maximum": 6, "description": "0 is Sunday" }, "hour": { "type": "integer", "minimum": 0, "maximum": 23 } } },
-          "attach_poster": { "type": "boolean" },
+          "attach_poster": { "type": "boolean", "description": "Posters on playback, request and recently-added alerts" },
           "silo_link": { "type": "boolean", "description": "\"Open in Silo\" link to /admin/activity on stream alerts" }
         }
       },
@@ -320,7 +321,7 @@
           "pushover_message": { "type": "string" },
           "quota": { "type": "object", "properties": { "limit": { "type": "integer" }, "remaining": { "type": "integer" }, "reset": { "type": "integer", "description": "Unix time" }, "low": { "type": "boolean" } } },
           "alert_types": { "type": "array", "items": { "type": "object", "properties": {
-            "key": { "$ref": "#/components/schemas/AlertKey" }, "group": { "type": "string", "enum": ["playback", "watchdog", "server", "scheduled"] },
+            "key": { "$ref": "#/components/schemas/AlertKey" }, "group": { "type": "string", "enum": ["requests", "playback", "watchdog", "server", "scheduled"] },
             "label": { "type": "string" }, "description": { "type": "string" }, "default_title": { "type": "string" }, "default_message": { "type": "string" },
             "placeholders": { "type": "array", "items": { "type": "string" } }, "noise_controlled": { "type": "boolean" },
             "limits": { "type": "array", "items": { "type": "object", "properties": { "key": { "type": "string" }, "label": { "type": "string" }, "unit": { "type": "string" }, "max": { "type": "integer" }, "optional": { "type": "boolean" } } } },

@@ -49,6 +49,9 @@ type recipient struct {
 	// poster is the image to attach, fetched once per event; nil for none.
 	poster     []byte
 	posterType string
+	// link is a path on Silo's web app the alert opens, for alerts whose
+	// link isn't the live streams page.
+	link string
 }
 
 // newRecipient builds a recipient whose handled-event ID extends baseKey.
@@ -155,10 +158,13 @@ func (p *Plugin) lookUp(ctx context.Context, log *slog.Logger, apiKey, eventKey 
 	pb := ev.pb
 	wants := func(match func(*recipient) bool) bool { return slices.ContainsFunc(candidates, match) }
 	needCount := wants(func(r *recipient) bool { return isLimitAlert(r.kind) })
-	// Why a start isn't direct play is only on Silo's session list, not on
-	// the event. A failed lookup just leaves {transcode_reasons} empty.
-	needReasons := pb.Event == eventSessionStarted && pb.Method != "direct" && len(pb.Reasons) == 0 &&
-		wants(func(r *recipient) bool { return r.kind == alertStreamStarted })
+	// The event carries only the SDK's public session fields: the client
+	// label, resolutions, decisions, hardware, duration, subtitles and why a
+	// stream isn't direct play are on Silo's session list (live sessions) or
+	// its playback history (a stop). A failed lookup just leaves those
+	// placeholders empty.
+	needRow := pb.Event != eventSessionStopped && len(candidates) > 0
+	needHistory := pb.Event == eventSessionStopped && len(candidates) > 0
 	needLibs := pb.ContentID != "" && wants(func(r *recipient) bool {
 		return isPlaybackAlert(r.kind) && len(r.admin.Filters.Libraries) > 0
 	})
@@ -172,20 +178,32 @@ func (p *Plugin) lookUp(ctx context.Context, log *slog.Logger, apiKey, eventKey 
 		wg.Go(func() { confirmed, roleStop, roleAgain = p.confirmAdmins(lctx, log, base, apiKey, candidates) })
 	}
 	var countErr, libsErr, seenErr error
-	if needCount || needReasons {
+	var ownRow *adminSession
+	var ownHistory *adminHistory
+	if needHistory {
+		wg.Go(func() {
+			h, err := p.silo.PlaybackHistoryEntry(lctx, base, apiKey, pb.SessionID)
+			if err != nil {
+				log.Debug("could not read the stop's playback history entry", "error", err)
+				return
+			}
+			ownHistory = h
+		})
+	}
+	if needCount || needRow {
 		wg.Go(func() {
 			rows, err := p.silo.Sessions(lctx, base, apiKey)
 			if err != nil {
 				if needCount {
 					countErr = err
 				} else {
-					log.Debug("could not read why the stream isn't direct play", "error", err)
+					log.Debug("could not read the stream's details from Silo's session list", "error", err)
 				}
 				return
 			}
-			for _, row := range rows {
-				if row.SessionID == pb.SessionID && len(row.AdaptationReasons) > 0 {
-					pb.Reasons = row.AdaptationReasons
+			for i := range rows {
+				if rows[i].SessionID == pb.SessionID {
+					ownRow = &rows[i]
 				}
 			}
 			if needCount {
@@ -219,6 +237,12 @@ func (p *Plugin) lookUp(ctx context.Context, log *slog.Logger, apiKey, eventKey 
 		})
 	}
 	wg.Wait()
+	if ownRow != nil {
+		pb.fillFromSession(ownRow)
+	}
+	if ownHistory != nil {
+		pb.fillFromHistory(ownHistory)
+	}
 	if roleStop {
 		return nil, true, false
 	}
@@ -521,8 +545,13 @@ func (p *Plugin) sendAdminAlert(ctx context.Context, log *slog.Logger, r *recipi
 	msg := p.adminPush(ctx, r.admin, r.profile, r.kind, r.vars, at)
 	msg.Token = r.token
 	msg.Priority = r.admin.priorityAt(r.profile, msg.Priority, p.now())
-	if isPlaybackAlert(r.kind) && r.admin.AttachPoster {
+	if (isPlaybackAlert(r.kind) || isRequestAlert(r.kind)) && r.admin.AttachPoster {
 		msg.Attachment, msg.AttachmentType = r.poster, r.posterType
+	}
+	if r.link != "" && r.admin.siloLink() {
+		if base := p.publicBaseURL(ctx); base != "" {
+			msg.URL, msg.URLTitle = base+r.link, "Open in Silo"
+		}
 	}
 	if err := p.pushover.Send(ctx, msg); err != nil {
 		var perr *pushoverError

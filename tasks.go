@@ -99,6 +99,8 @@ func (s *taskServer) Run(ctx context.Context, req *pluginv1.RunScheduledTaskRequ
 		out, err = p.runHealthCheck(ctx, p.taskNow())
 	case capWeeklyDigest:
 		out, err = p.runDigest(ctx, p.taskNow())
+	case capServerWatch:
+		out, err = p.runServerWatch(ctx, p.taskNow())
 	default:
 		return nil, fmt.Errorf("this plugin has no scheduled task %q", id)
 	}
@@ -154,6 +156,12 @@ type healthNode struct {
 	Name    string `json:"name"`
 	Type    string `json:"type"`
 	Healthy bool   `json:"healthy"`
+	// GPUs is how many GPUs the node reported; -1 when it sent no sample.
+	GPUs int `json:"gpus"`
+	// Disks are the node's own disks (scratch and library mounts).
+	Disks []healthDisk `json:"disks,omitempty"`
+	// OOMKills is the node container's out-of-memory kill count.
+	OOMKills *int64 `json:"oom_kills,omitempty"`
 }
 
 type healthDisk struct {
@@ -184,6 +192,23 @@ type healthResult struct {
 	// MemPct is how much memory is in use; -1 when Silo didn't say.
 	MemPct int          `json:"mem_pct"`
 	Disks  []healthDisk `json:"disks,omitempty"`
+	// CPUPct is how busy the CPUs Silo can use are; -1 when Silo didn't say.
+	CPUPct int `json:"cpu_pct"`
+	// OOMKills is Silo's container's out-of-memory kill count.
+	OOMKills *int64 `json:"oom_kills,omitempty"`
+
+	// expectGPUs is how many GPUs each node had before (from the saved
+	// state), so a node that lost its GPU is a problem.
+	expectGPUs map[string]int
+	// events are one-off happenings (an out-of-memory kill) every admin with
+	// health alerts hears about once; they open no problem.
+	events []healthEvent
+}
+
+// healthEvent is a one-off line in a health alert, with the key that makes
+// its alert ID.
+type healthEvent struct {
+	key, line string
 }
 
 func pct(used, total float64) int {
@@ -227,7 +252,7 @@ func depState(c siloComponent) string {
 // leaves its part of the result unset; err is set when nothing could be read
 // (or the key was refused), and then the run has nothing to go on.
 func (p *Plugin) readHealth(ctx context.Context, log *slog.Logger, base, key string, now time.Time) (*healthResult, error) {
-	res := &healthResult{At: now, MemPct: -1}
+	res := &healthResult{At: now, MemPct: -1, CPUPct: -1}
 	var nodes []siloNode
 	var status *siloServerStatus
 	var resources *siloResources
@@ -257,7 +282,21 @@ func (p *Plugin) readHealth(ctx context.Context, log *slog.Logger, base, key str
 		res.NodesOK = true
 		for _, n := range nodes {
 			if n.Enabled && n.LastHealthCheck != nil && n.ID != "" {
-				res.Nodes = append(res.Nodes, healthNode{ID: n.ID, Name: n.Name, Type: n.Type, Healthy: n.Healthy})
+				hn := healthNode{ID: n.ID, Name: n.Name, Type: n.Type, Healthy: n.Healthy, GPUs: -1}
+				if r := n.Resources; r != nil {
+					hn.GPUs = len(r.GPU)
+					if r.System != nil {
+						for i, d := range r.System.Disks {
+							disk := healthDisk{Key: "node" + diskKey(d, i) + "@" + n.ID, Name: diskName(d, i), Pct: pct(d.UsedGB, d.TotalGB)}
+							if d.Unavailable || d.Stale {
+								disk.Pct = -1
+							}
+							hn.Disks = append(hn.Disks, disk)
+						}
+					}
+					hn.OOMKills = r.Attribution.oomKills()
+				}
+				res.Nodes = append(res.Nodes, hn)
 			}
 		}
 	}
@@ -273,6 +312,10 @@ func (p *Plugin) readHealth(ctx context.Context, log *slog.Logger, base, key str
 		res.ResourcesOK = true
 		sys := resources.System
 		res.MemPct = pct(float64(sys.MemUsedMB), float64(sys.MemTotalMB))
+		if sys.CPUPct != nil {
+			res.CPUPct = int(min(max(*sys.CPUPct, 0), 100))
+		}
+		res.OOMKills = resources.Attribution.oomKills()
 		for i, d := range sys.Disks {
 			disk := healthDisk{Key: diskKey(d, i), Name: diskName(d, i), Pct: pct(d.UsedGB, d.TotalGB)}
 			if d.Unavailable || d.Stale {
@@ -306,12 +349,21 @@ func (r *healthResult) verdicts(a *AdminSettings, open map[string]healthProblem)
 	vs := map[string]verdict{}
 	if r.NodesOK {
 		for _, n := range r.Nodes {
-			label := titleCase(cmp.Or(n.Type, "stream")) + " node “" + n.Name + "”"
+			label := nodeLabel(n)
 			v := verdict{kind: verdictOK, bad: label + " isn't healthy", fixed: label + " is healthy again"}
 			if !n.Healthy {
 				v.kind = verdictBad
 			}
 			vs["node:"+n.ID] = v
+			// A node that had a GPU and reports none can't hardware
+			// transcode: its driver or the container lost the card.
+			if want := r.expectGPUs[n.ID]; want > 0 && n.GPUs >= 0 {
+				g := verdict{kind: verdictOK, bad: label + " can't see its GPU any more", fixed: label + " sees its GPU again"}
+				if n.GPUs == 0 {
+					g.kind = verdictBad
+				}
+				vs["gpu:"+n.ID] = g
+			}
 		}
 	}
 	if r.ServerOK {
@@ -362,6 +414,28 @@ func (r *healthResult) verdicts(a *AdminSettings, open map[string]healthProblem)
 					func() string { return fmt.Sprintf("Disk “%s” is down to %d%%", d.Name, d.Pct) })
 			}
 		}
+		if limit := a.Limits.CPUPct; limit > 0 {
+			judge("cpu", r.CPUPct, limit,
+				func() string { return fmt.Sprintf("CPU is %d%% busy (limit %d%%)", r.CPUPct, limit) },
+				func() string { return fmt.Sprintf("CPU is down to %d%%", r.CPUPct) })
+		}
+	}
+	if limit := a.Limits.DiskPct; limit > 0 && r.NodesOK {
+		for _, n := range r.Nodes {
+			for _, d := range n.Disks {
+				v := verdict{kind: verdictUnknown}
+				if d.Pct >= 0 {
+					_, wasOpen := open[d.Key]
+					name := nodeLabel(n) + " disk “" + d.Name + "”"
+					if d.Pct > limit || (wasOpen && d.Pct > limit-healthClearMargin) {
+						v = verdict{kind: verdictBad, bad: fmt.Sprintf("%s is %d%% full (limit %d%%)", name, d.Pct, limit)}
+					} else {
+						v = verdict{kind: verdictOK, fixed: fmt.Sprintf("%s is down to %d%%", name, d.Pct)}
+					}
+				}
+				vs[d.Key] = v
+			}
+		}
 	}
 	return vs
 }
@@ -371,11 +445,11 @@ func (r *healthResult) verdicts(a *AdminSettings, open map[string]healthProblem)
 // cleared.
 func (r *healthResult) observes(key string) bool {
 	switch {
-	case strings.HasPrefix(key, "node:"):
+	case strings.HasPrefix(key, "node:"), strings.HasPrefix(key, "gpu:"), strings.HasPrefix(key, "nodedisk:"):
 		return r.NodesOK
 	case key == "restart", strings.HasPrefix(key, "dep:"):
 		return r.ServerOK
-	case key == "memory", strings.HasPrefix(key, "disk:"):
+	case key == "memory", key == "cpu", strings.HasPrefix(key, "disk:"):
 		return r.ResourcesOK
 	}
 	return true // a problem this plugin no longer knows about
@@ -401,6 +475,91 @@ type healthAdmin struct {
 type healthState struct {
 	Last   *healthResult           `json:"last,omitempty"`
 	Admins map[string]*healthAdmin `json:"admins"`
+	// GPUs is how many GPUs each node has had, so losing them is noticed.
+	GPUs map[string]gpuMark `json:"gpus,omitempty"`
+	// OOM is the last out-of-memory kill count of Silo ("server") and of
+	// each node ("node:<id>").
+	OOM map[string]int64 `json:"oom,omitempty"`
+}
+
+// gpuMark is how many GPUs a node had, and since when it has had none.
+type gpuMark struct {
+	Count     int       `json:"count"`
+	ZeroSince time.Time `json:"zero_since,omitzero"`
+}
+
+// gpuForget is how long a node can go without a GPU before it's taken to
+// have none on purpose (the card was moved), and stops being a problem.
+const gpuForget = 7 * 24 * time.Hour
+
+// nodeLabel names a node in a health line: Transcode node “rtx3060”.
+func nodeLabel(n healthNode) string {
+	return titleCase(cmp.Or(n.Type, "stream")) + " node “" + n.Name + "”"
+}
+
+// noteResources prepares a result's GPU and memory-kill checks from the
+// saved state, and moves the state on to what this check saw.
+func (st *healthState) noteResources(r *healthResult, now time.Time) {
+	if st.GPUs == nil {
+		st.GPUs = map[string]gpuMark{}
+	}
+	if st.OOM == nil {
+		st.OOM = map[string]int64{}
+	}
+	r.expectGPUs = map[string]int{}
+	if r.NodesOK {
+		live := map[string]bool{}
+		for _, n := range r.Nodes {
+			live[n.ID] = true
+			mark := st.GPUs[n.ID]
+			switch {
+			case n.GPUs < 0:
+				// No sample: say nothing, keep what was known.
+			case n.GPUs > 0:
+				mark = gpuMark{Count: n.GPUs}
+			case mark.Count > 0 && mark.ZeroSince.IsZero():
+				mark.ZeroSince = now
+			case mark.Count > 0 && now.Sub(mark.ZeroSince) > gpuForget:
+				mark = gpuMark{}
+			}
+			r.expectGPUs[n.ID] = mark.Count
+			if mark.Count > 0 {
+				st.GPUs[n.ID] = mark
+			} else {
+				delete(st.GPUs, n.ID)
+			}
+			if n.OOMKills != nil {
+				r.noteOOM(st, "node:"+n.ID, *n.OOMKills, nodeLabel(n))
+			}
+		}
+		for id := range st.GPUs {
+			if !live[id] {
+				delete(st.GPUs, id) // node removed
+			}
+		}
+	}
+	if r.ResourcesOK && r.OOMKills != nil {
+		r.noteOOM(st, "server", *r.OOMKills, "Silo")
+	}
+}
+
+// noteOOM turns a higher out-of-memory kill count into a one-off line. The
+// first count seen is only recorded.
+func (r *healthResult) noteOOM(st *healthState, source string, kills int64, who string) {
+	prev, known := st.OOM[source]
+	st.OOM[source] = kills
+	if !known || kills <= prev {
+		return
+	}
+	n := kills - prev
+	what := "a process was"
+	if n > 1 {
+		what = strconv.FormatInt(n, 10) + " processes were"
+	}
+	r.events = append(r.events, healthEvent{
+		key:  "oom:" + source + ":" + strconv.FormatInt(kills, 10),
+		line: who + " ran out of memory: " + what + " killed (a transcode or Silo itself may have stopped)",
+	})
 }
 
 func (st *healthState) entries() int {
@@ -514,6 +673,9 @@ func changeFor(a *AdminSettings, prev *healthAdmin, r *healthResult, now time.Ti
 		c.next[key] = healthProblem{Text: vs[key].bad, Since: now}
 		c.newKeys, c.newLines = append(c.newKeys, key), append(c.newLines, vs[key].bad)
 	}
+	for _, e := range r.events {
+		c.newKeys, c.newLines = append(c.newKeys, e.key), append(c.newLines, e.line)
+	}
 	return c
 }
 
@@ -613,6 +775,9 @@ func (p *Plugin) runHealthCheck(ctx context.Context, now time.Time) (map[string]
 		wanted[strconv.Itoa(r.admin.UserID)] = true
 	}
 	st.forgetUnwanted(wanted, now)
+	// Out-of-memory counts move on only once the alerts about them are out.
+	oomBefore := maps.Clone(st.OOM)
+	st.noteResources(result, now)
 
 	var changes []*healthChange
 	var recipients []*recipient
@@ -684,6 +849,9 @@ func (p *Plugin) runHealthCheck(ctx context.Context, now time.Time) (map[string]
 	if st.Last == nil || !sameHealth(st.Last, result) || now.Sub(st.Last.At) >= healthHeartbeat {
 		st.Last = result
 	}
+	if pending > 0 {
+		st.OOM = oomBefore
+	}
 	wctx, wcancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
 	defer wcancel()
 	if err := p.health.write(wctx, st, raw); err != nil {
@@ -744,6 +912,10 @@ func (st *healthState) forgetUnwanted(wanted map[string]bool, now time.Time) {
 type digestStats struct {
 	top      *siloTopActivity
 	activity *siloPlaybackActivity
+	// The rest is optional: a part Silo couldn't give leaves its line empty.
+	insights map[string]*siloInsights // by time zone
+	requests *siloRequestCounts
+	issues   *siloIssueCounts
 }
 
 // fmtWatchTime is "41h 20m", or "35m" under an hour.
@@ -818,7 +990,12 @@ func (d *digestStats) vars(a *AdminSettings, n int) map[string]string {
 		}
 		return heading + "\n" + strings.Join(lines, "\n")
 	}
+	peak, busiest := d.insightLines(a)
 	return map[string]string{
+		"peak":          peak,
+		"busiest":       busiest,
+		"requests":      d.requestLine(),
+		"issues":        d.issueLine(),
 		"plays":         strconv.FormatInt(plays, 10),
 		"watch_time":    watch,
 		"profiles":      strconv.FormatInt(rel.UniqueProfiles, 10),
@@ -829,6 +1006,67 @@ func (d *digestStats) vars(a *AdminSettings, n int) map[string]string {
 		"top_users":     list("Top viewers", users),
 		"top_titles":    list("Top titles", titles),
 	}
+}
+
+// insightLines are the week's busiest moment and busiest hour, in the
+// admin's time zone: "Peak: 4 streams at once (Sat 21:10)" and
+// "Busiest: Saturday 8–9 PM".
+func (d *digestStats) insightLines(a *AdminSettings) (peak, busiest string) {
+	in := d.insights[a.TimeZone]
+	if in == nil {
+		return "", ""
+	}
+	loc := a.location()
+	if n := in.Summary.PeakConcurrentStreams; n > 0 {
+		peak = "Peak: " + plural(int(n), "stream", "streams") + " at once"
+		if at := in.Summary.PeakConcurrentAt; at != nil {
+			peak += " (" + at.In(loc).Format("Mon 15:04") + ")"
+		}
+	}
+	best := -1
+	for i, c := range in.Heatmap {
+		if c.WatchSeconds > 0 && (best < 0 || c.WatchSeconds > in.Heatmap[best].WatchSeconds) {
+			best = i
+		}
+	}
+	if best >= 0 {
+		c := in.Heatmap[best]
+		day := time.Weekday((c.DayOfWeek + 1) % 7) // Silo counts from Monday
+		from := time.Date(2000, 1, 1, c.Hour, 0, 0, 0, time.UTC)
+		busiest = fmt.Sprintf("Busiest: %s %s–%s", day, from.Format("3PM"), from.Add(time.Hour).Format("3PM"))
+	}
+	return peak, busiest
+}
+
+// requestLine is the request queue as it stands: "Requests: 3 waiting for
+// approval, 2 on the way, 1 failed". Empty when the queue is empty or off.
+func (d *digestStats) requestLine() string {
+	r := d.requests
+	if r == nil || !r.RequestsEnabled {
+		return ""
+	}
+	var parts []string
+	if r.NeedsApproval > 0 {
+		parts = append(parts, strconv.FormatInt(r.NeedsApproval, 10)+" waiting for approval")
+	}
+	if r.InProgress > 0 {
+		parts = append(parts, strconv.FormatInt(r.InProgress, 10)+" on the way")
+	}
+	if r.Failed > 0 {
+		parts = append(parts, strconv.FormatInt(r.Failed, 10)+" failed")
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "Requests: " + strings.Join(parts, ", ")
+}
+
+// issueLine is "Problem reports: 2 open", empty when none are open.
+func (d *digestStats) issueLine() string {
+	if d.issues == nil || !d.issues.Enabled || d.issues.Open <= 0 {
+		return ""
+	}
+	return "Problem reports: " + strconv.FormatInt(d.issues.Open, 10) + " open"
 }
 
 func playsText(n int64) string {
@@ -916,6 +1154,25 @@ func (p *Plugin) runDigest(ctx context.Context, now time.Time) (map[string]any, 
 	})
 	wg.Go(func() { stats.activity, actErr = p.silo.PlaybackActivity(lctx, base, cfg.MonitorAPIKey, digestDays*24) })
 	wg.Go(func() { confirmed, stop, confirmAgain = p.confirmAdmins(lctx, log, base, cfg.MonitorAPIKey, pending) })
+	// The extras are best-effort: an older Silo or a failed read only leaves
+	// their lines out.
+	stats.insights = map[string]*siloInsights{}
+	var insightsMu sync.Mutex
+	zones := map[string]bool{}
+	for _, r := range pending {
+		zones[r.admin.TimeZone] = true
+	}
+	for tz := range zones {
+		wg.Go(func() {
+			if in, err := p.silo.InsightsWeek(lctx, base, cfg.MonitorAPIKey, tz); err == nil {
+				insightsMu.Lock()
+				stats.insights[tz] = in
+				insightsMu.Unlock()
+			}
+		})
+	}
+	wg.Go(func() { stats.requests, _ = p.silo.RequestCounts(lctx, base, cfg.MonitorAPIKey) })
+	wg.Go(func() { stats.issues, _ = p.silo.IssueCounts(lctx, base, cfg.MonitorAPIKey) })
 	wg.Wait()
 	cancel()
 	for _, err := range []error{topErr, actErr} {

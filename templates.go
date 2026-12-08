@@ -118,6 +118,39 @@ var notificationTypes = []notificationType{
 		Placeholders:   append([]string{"title", "media_type"}, commonPlaceholders...),
 		Sample:         map[string]string{"title": "Dune: Part Two", "media_type": "Movie"},
 	},
+	// Problem reports (Silo's issues): Silo tells the person who reported a
+	// problem when an admin fixes it, closes it or replies. The admin's reply
+	// itself isn't passed to plugins, only that there is one.
+	{
+		Key:            "issue.resolved",
+		Label:          "Problem fixed",
+		Description:    "An admin fixed a problem you reported with a title.",
+		DefaultTitle:   "Problem fixed",
+		DefaultMessage: "{title} {sxe}\nThe problem you reported has been fixed.",
+		DefaultEnabled: true,
+		Placeholders:   append([]string{"title", "episode_title", "sxe"}, commonPlaceholders...),
+		Sample:         map[string]string{"title": "Severance", "episode_title": "Hello, Ms. Cobel", "sxe": "S02E01"},
+	},
+	{
+		Key:            "issue.dismissed",
+		Label:          "Problem report closed",
+		Description:    "An admin closed a problem you reported without changing anything.",
+		DefaultTitle:   "Problem report closed",
+		DefaultMessage: "{title} {sxe}\nYour problem report was closed.",
+		DefaultEnabled: true,
+		Placeholders:   append([]string{"title", "episode_title", "sxe"}, commonPlaceholders...),
+		Sample:         map[string]string{"title": "Severance", "episode_title": "Hello, Ms. Cobel", "sxe": "S02E01"},
+	},
+	{
+		Key:            "issue.reply",
+		Label:          "Reply to your problem report",
+		Description:    "An admin replied to a problem you reported. Open Silo to read the reply.",
+		DefaultTitle:   "Reply about your problem report",
+		DefaultMessage: "{title} {sxe}\nAn admin replied to your problem report. Open Silo to read it.",
+		DefaultEnabled: true,
+		Placeholders:   append([]string{"title", "episode_title", "sxe"}, commonPlaceholders...),
+		Sample:         map[string]string{"title": "Severance", "episode_title": "Hello, Ms. Cobel", "sxe": "S02E01"},
+	},
 	{
 		Key:            otherTypeKey,
 		Label:          "Other Silo notices",
@@ -249,6 +282,14 @@ const (
 	alertHealth          = "health"
 	alertHealthRecovered = "health.recovered"
 	alertDigest          = "digest.weekly"
+
+	// The server watch task (watch.go): the request queue, problem reports
+	// and the library.
+	alertRequestNew    = "request.new"
+	alertRequestFailed = "request.failed"
+	alertRequestDone   = "request.done"
+	alertIssuesNew     = "issues.new"
+	alertLibraryAdded  = "library.added"
 )
 
 // Alert groups, shown as headings on the page.
@@ -259,7 +300,26 @@ const (
 	// groupScheduled alerts come from scheduled tasks rather than Silo's
 	// events.
 	groupScheduled = "scheduled"
+	// groupRequests alerts come from the server watch task: requests,
+	// problem reports and the library.
+	groupRequests = "requests"
 )
+
+// isTaskGroup reports whether a group's alerts come from a scheduled task.
+func isTaskGroup(group string) bool { return group == groupScheduled || group == groupRequests }
+
+// adminRequestPlaceholders are filled on every request alert.
+var adminRequestPlaceholders = []string{
+	"user", "profile", "user_profile", "title", "year", "title_year", "media_type", "seasons", "status", "source", "overview", "reason",
+}
+
+var requestSample = map[string]string{
+	"user": "alice", "profile": "Kids", "user_profile": "alice (Kids)", "title": "Dune: Part Two", "year": "2024",
+	"title_year": "Dune: Part Two (2024)", "media_type": "Movie", "seasons": "", "status": "Needs your approval",
+	"source":   "",
+	"overview": "Paul Atreides unites with Chani and the Fremen while seeking revenge against the conspirators who destroyed his family.",
+	"reason":   "",
+}
 
 // adminAlertType describes one admin alert with its default wording.
 type adminAlertType struct {
@@ -455,16 +515,71 @@ var adminAlertTypes = []adminAlertType{
 		},
 	},
 	{
+		Key:            alertRequestNew,
+		Group:          groupRequests,
+		Label:          "New request",
+		Description:    "Someone asks for a movie or show, including requests Silo approves on its own and ones added from a watchlist. Checked every minute.",
+		DefaultTitle:   "New request from {user_profile}",
+		DefaultMessage: "{title_year} · {media_type}\n{seasons}\n{status}\n{source}",
+		Placeholders:   adminRequestPlaceholders,
+		Sample:         requestSample,
+	},
+	{
+		Key:            alertRequestFailed,
+		Group:          groupRequests,
+		Label:          "Request failed",
+		Description:    "A request couldn't be sent to the download server, or its download failed. Admin > Requests shows why and has Retry.",
+		DefaultTitle:   "Request failed: {title_year}",
+		DefaultMessage: "Requested by {user_profile}\n{seasons}",
+		Placeholders:   adminRequestPlaceholders,
+		Sample:         sampleWithRequest(map[string]string{"status": ""}),
+	},
+	{
+		Key:            alertRequestDone,
+		Group:          groupRequests,
+		Label:          "Request available",
+		Description:    "Something requested has arrived in the library. The person who asked gets Silo's own notice; this one is for you.",
+		DefaultTitle:   "Now available: {title_year}",
+		DefaultMessage: "Requested by {user_profile}\n{seasons}",
+		Placeholders:   adminRequestPlaceholders,
+		Sample:         sampleWithRequest(map[string]string{"status": ""}),
+	},
+	{
+		Key:            alertIssuesNew,
+		Group:          groupRequests,
+		Label:          "Problem reported",
+		Description:    "Someone reports a problem with a title (no audio, wrong subtitles and the like). The read-only key can only count reports, so open Admin > Issues to read them.",
+		DefaultTitle:   "{what}",
+		DefaultMessage: "{open} open in Admin > Issues",
+		Placeholders:   []string{"what", "count", "open"},
+		Sample:         map[string]string{"what": "A new problem was reported", "count": "1", "open": "3"},
+	},
+	{
+		Key:            alertLibraryAdded,
+		Group:          groupRequests,
+		Label:          "Recently added",
+		Description:    "New movies and episodes reach the library. They're gathered until no more have arrived for 10 minutes, so a scan is one push.",
+		DefaultTitle:   "Added to Silo: {summary}",
+		DefaultMessage: "{titles}",
+		Placeholders:   []string{"summary", "count", "movies", "episodes", "shows", "titles", "libraries"},
+		Sample: map[string]string{
+			"summary": "1 movie and 8 episodes", "count": "10", "movies": "1", "episodes": "8", "shows": "2",
+			"titles":    "Dune: Part Two (2024)\nThe Bear: 6 episodes (S03E01–S03E06)\nSeverance: 2 episodes (S02E09–S02E10)",
+			"libraries": "Movies, TV Shows",
+		},
+	},
+	{
 		Key:            alertHealth,
 		Group:          groupScheduled,
 		Label:          "Server health problems",
-		Description:    "A scheduled check of Silo's health finds something new wrong: a node that isn't healthy, Silo needing a restart, the database or Redis not answering, or the server's disk or memory over your limits. You hear about each problem once, and again only if it comes back after a recovery.",
+		Description:    "A check of Silo's health every 5 minutes finds something new wrong: a node that isn't healthy or lost its GPU, Silo needing a restart, the database or Redis not answering, Silo or a node running out of memory and killing a process, or a disk (the server's or a node's), memory or CPU over your limits. You hear about each problem once, and again only if it comes back after a recovery.",
 		DefaultTitle:   "Silo needs attention",
 		DefaultMessage: "{problems}\n{ongoing}",
 		Placeholders:   []string{"problems", "count", "ongoing"},
 		Limits: []alertLimit{
 			{Key: "disk_pct", Label: "Alert when a disk is more than", Unit: "% full", Max: maxPercentLimit, Optional: true},
 			{Key: "memory_pct", Label: "Alert when memory use is over", Unit: "%", Max: maxPercentLimit, Optional: true},
+			{Key: "cpu_pct", Label: "Alert when the CPU is busier than", Unit: "%", Max: maxPercentLimit, Optional: true},
 		},
 		Sample: map[string]string{
 			"problems": "Transcode node “gpu-1” isn't healthy\nDisk “library-1” is 93% full (limit 90%)",
@@ -491,17 +606,24 @@ var adminAlertTypes = []adminAlertType{
 		Key:            alertDigest,
 		Group:          groupScheduled,
 		Label:          "Weekly digest",
-		Description:    "A summary of the last 7 days: plays, time watched, who watched the most and the most played titles. The users you ignore are left out of the top viewers.",
+		Description:    "A summary of the last 7 days: plays, time watched, the busiest moment and hour, requests and problem reports waiting, who watched the most and the most played titles. The users you ignore are left out of the top viewers.",
 		DefaultTitle:   "Silo this week",
-		DefaultMessage: "{plays} plays · {watch_time} watched\n{profiles} profiles · {transcode_pct} transcoded · {completion} finished\n{top_users}\n{top_titles}",
-		Placeholders:   []string{"plays", "watch_time", "profiles", "transcodes", "transcode_pct", "completion", "days", "top_users", "top_titles"},
+		DefaultMessage: "{plays} plays · {watch_time} watched\n{profiles} profiles · {transcode_pct} transcoded · {completion} finished\n{peak}\n{busiest}\n{requests}\n{issues}\n{top_users}\n{top_titles}",
+		Placeholders:   []string{"plays", "watch_time", "profiles", "transcodes", "transcode_pct", "completion", "days", "peak", "busiest", "requests", "issues", "top_users", "top_titles"},
 		Sample: map[string]string{
 			"plays": "128", "watch_time": "41h 20m", "profiles": "6", "transcodes": "41", "transcode_pct": "32%",
-			"completion": "78%", "days": "7",
+			"completion": "78%", "days": "7", "peak": "Peak: 4 streams at once (Sat 21:10)", "busiest": "Busiest: Saturday 8PM–9PM",
+			"requests": "Requests: 2 waiting for approval, 1 on the way", "issues": "Problem reports: 1 open",
 			"top_users":  "Top viewers\n1. alice (Kids) · 31 plays · 12h 5m\n2. bob (Bob) · 22 plays · 9h 40m\n3. sam (Sam) · 18 plays · 7h 2m",
 			"top_titles": "Top titles\n1. Severance · 14 plays\n2. The Bear · 9 plays\n3. Dune: Part Two · 6 plays",
 		},
 	},
+}
+
+func sampleWithRequest(extra map[string]string) map[string]string {
+	s := maps.Clone(requestSample)
+	maps.Copy(s, extra)
+	return s
 }
 
 // adminAlertTypeByKey returns an alert type, or false for an unknown key.
@@ -512,6 +634,13 @@ func adminAlertTypeByKey(key string) (adminAlertType, bool) {
 		}
 	}
 	return adminAlertType{}, false
+}
+
+// isRequestAlert reports whether an alert comes from the server watch, whose
+// request and library alerts can carry a poster.
+func isRequestAlert(key string) bool {
+	t, _ := adminAlertTypeByKey(key)
+	return t.Group == groupRequests
 }
 
 // isPlaybackAlert reports whether an alert is about one stream's playback,

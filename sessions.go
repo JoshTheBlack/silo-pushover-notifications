@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"net/netip"
@@ -55,29 +56,40 @@ type lifecycleEvent struct {
 }
 
 // adminSession is the part of Silo's AdminPlaybackSession the alerts use.
+//
+// It reads two shapes. The session.* event carries the SDK's PlaybackSession
+// (content_id, series_name, episode_name), and the host cuts it down to that
+// type's fields (events.Project), so most of the playback details below are
+// missing from an event and are filled in from GET /api/v2/admin/sessions.
+// That list names an episode the way history does (silo-server #4561):
+// media_title is the episode, series_title the show, media_item_id the item.
 type adminSession struct {
-	SessionID           string `json:"session_id"`
-	UserID              string `json:"user_id"`
-	Username            string `json:"username"`
-	ProfileID           string `json:"profile_id"`
-	ProfileName         string `json:"profile_name"`
-	MediaTitle          string `json:"media_title"`
-	MediaType           string `json:"media_type"`
-	SeriesName          string `json:"series_name"`
-	EpisodeName         string `json:"episode_name"`
-	SeasonNumber        *int   `json:"season_number"`
-	EpisodeNumber       *int   `json:"episode_number"`
-	ContentID           string `json:"content_id"`
-	PosterURL           string `json:"poster_url"`
-	DeviceID            string `json:"device_id"`
-	DevicePlatform      string `json:"device_platform"`
-	ClientName          string `json:"client_name"`
-	ClientVersion       string `json:"client_version"`
-	ClientLabel         string `json:"client_label"`
-	ClientIP            string `json:"client_ip"`
-	StreamLocation      string `json:"stream_location"`
-	PlayMethod          string `json:"play_method"`
-	EffectivePlayMethod string `json:"effective_play_method"`
+	SessionID     string `json:"session_id"`
+	UserID        string `json:"user_id"`
+	Username      string `json:"username"`
+	ProfileID     string `json:"profile_id"`
+	ProfileName   string `json:"profile_name"`
+	MediaTitle    string `json:"media_title"`
+	MediaType     string `json:"media_type"`
+	SeriesName    string `json:"series_name"`  // event shape
+	EpisodeName   string `json:"episode_name"` // event shape
+	SeriesTitle   string `json:"series_title"` // session list shape
+	SeasonNumber  *int   `json:"season_number"`
+	EpisodeNumber *int   `json:"episode_number"`
+	ContentID     string `json:"content_id"`    // event shape
+	MediaItemID   string `json:"media_item_id"` // session list shape
+	PosterURL     string `json:"poster_url"`
+	// Subtitle is the subtitle the plan delivers (session list only).
+	Subtitle            *siloSubtitle `json:"subtitle"`
+	DeviceID            string        `json:"device_id"`
+	DevicePlatform      string        `json:"device_platform"`
+	ClientName          string        `json:"client_name"`
+	ClientVersion       string        `json:"client_version"`
+	ClientLabel         string        `json:"client_label"`
+	ClientIP            string        `json:"client_ip"`
+	StreamLocation      string        `json:"stream_location"`
+	PlayMethod          string        `json:"play_method"`
+	EffectivePlayMethod string        `json:"effective_play_method"`
 	// AdaptationReasons say why Silo converts or repackages the file. Only
 	// GET /api/v2/admin/sessions has them; the session.* event's row doesn't.
 	AdaptationReasons     []string `json:"adaptation_reasons"`
@@ -97,8 +109,39 @@ type adminSession struct {
 	HasPlaybackControl *bool `json:"has_playback_control"`
 }
 
+// siloSubtitle is the subtitle a play delivers (AdminPlaybackSession and
+// AdminPlaybackHistoryEntry subtitle).
+type siloSubtitle struct {
+	Delivery        string  `json:"delivery"` // burn_in, embedded, hls_rendition, sidecar
+	Format          *string `json:"format"`
+	Codec           *string `json:"codec"`
+	Language        *string `json:"language"`
+	Forced          bool    `json:"forced"`
+	HearingImpaired bool    `json:"hearing_impaired"`
+}
+
+// series is the show an episode row belongs to, in either shape.
+func (s *adminSession) series() string { return cmp.Or(s.SeriesName, s.SeriesTitle) }
+
+// itemID is the catalog item, in either shape.
+func (s *adminSession) itemID() string { return cmp.Or(s.ContentID, s.MediaItemID) }
+
+// episodeTitle is an episode's own title, in either shape: the event names it
+// episode_name, the session list puts it in media_title next to series_title.
+func (s *adminSession) episodeTitle() string {
+	if s.EpisodeName != "" {
+		return s.EpisodeName
+	}
+	if s.series() != "" {
+		return s.MediaTitle
+	}
+	return ""
+}
+
 // adminHistory is the part of Silo's AdminPlaybackHistoryEntry the alerts
-// use. Most fields are nullable.
+// use. Most fields are nullable. The session.stopped event carries the SDK's
+// PlaybackHistoryEntry, which lacks played_seconds, client_version and the
+// decisions; GET /api/v2/admin/playback-history/{session_id} has them all.
 type adminHistory struct {
 	SessionID       string   `json:"session_id"`
 	UserID          string   `json:"user_id"`
@@ -125,6 +168,13 @@ type adminHistory struct {
 	ClientVersion   *string  `json:"client_version"`
 	EndReason       *string  `json:"end_reason"`
 	StartedAt       string   `json:"started_at"`
+	// Only on the playback history entry, not the event.
+	StreamLocation   *string       `json:"stream_location"`
+	SourceResolution *string       `json:"source_resolution"`
+	TargetResolution *string       `json:"target_resolution"`
+	TranscodeHWAccel *string       `json:"transcode_hw_accel"`
+	Adaptation       []string      `json:"adaptation_reasons"`
+	Subtitle         *siloSubtitle `json:"subtitle"`
 }
 
 // playback is one session event reduced to what filters, noise control and
@@ -155,6 +205,8 @@ type playback struct {
 	// Reasons are Silo's adaptation_reasons codes, from the admin session
 	// list (looked up on a start that isn't direct play).
 	Reasons []string
+	// Subtitles describes the subtitle delivered, "" for none.
+	Subtitles string
 
 	Position float64 // seconds, on start/pause/resume
 	Duration float64 // seconds, 0 when unknown
@@ -204,13 +256,11 @@ func parseLifecycle(eventName string, raw []byte, now time.Time) (pb playback, o
 
 func (pb *playback) fromSession(s *adminSession) {
 	pb.UserID, pb.Username, pb.ProfileName = s.UserID, s.Username, s.ProfileName
-	pb.MediaType, pb.MediaTitle, pb.Series = s.MediaType, s.MediaTitle, s.SeriesName
-	pb.EpisodeTitle = s.EpisodeName
-	if pb.EpisodeTitle == "" && s.SeriesName != "" {
-		pb.EpisodeTitle = s.MediaTitle
-	}
-	pb.Season, pb.Episode, pb.ContentID = s.SeasonNumber, s.EpisodeNumber, s.ContentID
+	pb.MediaType, pb.MediaTitle, pb.Series = s.MediaType, s.MediaTitle, s.series()
+	pb.EpisodeTitle = s.episodeTitle()
+	pb.Season, pb.Episode, pb.ContentID = s.SeasonNumber, s.EpisodeNumber, s.itemID()
 	pb.PosterURL = s.PosterURL
+	pb.Subtitles = subtitleLabel(s.Subtitle)
 	pb.DeviceID, pb.Platform, pb.ClientName, pb.ClientVersion = s.DeviceID, s.DevicePlatform, s.ClientName, s.ClientVersion
 	pb.ClientLabel, pb.ClientIP, pb.Location = s.ClientLabel, s.ClientIP, s.StreamLocation
 	pb.Method = s.EffectivePlayMethod
@@ -254,6 +304,146 @@ func (pb *playback) fromHistory(h *adminHistory) {
 	if h.DurationSeconds != nil {
 		pb.Duration = *h.DurationSeconds
 	}
+	pb.Location = str(h.StreamLocation)
+	pb.SourceResolution, pb.TargetResolution, pb.HWAccel = str(h.SourceResolution), str(h.TargetResolution), str(h.TranscodeHWAccel)
+	if len(h.Adaptation) > 0 {
+		pb.Reasons = h.Adaptation
+	}
+	pb.Subtitles = subtitleLabel(h.Subtitle)
+}
+
+// fillFromSession copies what the session list row knows and the event
+// didn't carry, for the same session. Facts the event did carry stay.
+func (pb *playback) fillFromSession(s *adminSession) {
+	var row playback
+	row.fromSession(s)
+	fillPlayback(pb, &row)
+}
+
+// fillFromHistory does the same for a stop, from the full history entry.
+func (pb *playback) fillFromHistory(h *adminHistory) {
+	var row playback
+	row.fromHistory(h)
+	if h.ClientIP == nil {
+		row.ClientIP = ""
+	}
+	fillPlayback(pb, &row)
+	// The event's history lacks the decisions, so its method is only the
+	// requested one; the full entry's is what was delivered.
+	if h.VideoDecision != nil || h.AudioDecision != nil {
+		pb.Method = row.Method
+	}
+}
+
+// fillPlayback copies each of row's facts that pb is missing.
+func fillPlayback(pb, row *playback) {
+	str := func(dst *string, v string) {
+		if *dst == "" {
+			*dst = v
+		}
+	}
+	str(&pb.Username, row.Username)
+	str(&pb.ProfileName, row.ProfileName)
+	str(&pb.MediaType, row.MediaType)
+	str(&pb.MediaTitle, row.MediaTitle)
+	str(&pb.Series, row.Series)
+	str(&pb.EpisodeTitle, row.EpisodeTitle)
+	str(&pb.ContentID, row.ContentID)
+	str(&pb.PosterURL, row.PosterURL)
+	str(&pb.DeviceID, row.DeviceID)
+	str(&pb.Platform, row.Platform)
+	str(&pb.ClientName, row.ClientName)
+	str(&pb.ClientVersion, row.ClientVersion)
+	str(&pb.ClientLabel, row.ClientLabel)
+	str(&pb.ClientIP, row.ClientIP)
+	str(&pb.SourceResolution, row.SourceResolution)
+	str(&pb.TargetResolution, row.TargetResolution)
+	str(&pb.HWAccel, row.HWAccel)
+	str(&pb.Subtitles, row.Subtitles)
+	if pb.Season == nil {
+		pb.Season = row.Season
+	}
+	if pb.Episode == nil {
+		pb.Episode = row.Episode
+	}
+	if row.Location != "" && (pb.Location == "" || !pb.FromRow) {
+		pb.Location = row.Location // Silo's own over a guess from the address
+	}
+	if pb.Method == "" {
+		pb.Method = row.Method
+	}
+	if len(pb.Reasons) == 0 {
+		pb.Reasons = row.Reasons
+	}
+	if pb.BitrateKbps == 0 {
+		pb.BitrateKbps = row.BitrateKbps
+	}
+	if pb.Duration == 0 {
+		pb.Duration = row.Duration
+	}
+	if pb.Position == 0 {
+		pb.Position = row.Position
+	}
+	if pb.Played == nil {
+		pb.Played = row.Played
+	}
+	if pb.StartedAt.IsZero() {
+		pb.StartedAt = row.StartedAt
+	}
+}
+
+// subtitleLabel describes a delivered subtitle: "English PGS subtitles
+// (burned in)". Empty when there are none.
+func subtitleLabel(s *siloSubtitle) string {
+	if s == nil {
+		return ""
+	}
+	deref := func(p *string) string {
+		if p == nil {
+			return ""
+		}
+		return *p
+	}
+	format := strings.ToUpper(cmp.Or(deref(s.Format), deref(s.Codec)))
+	switch format {
+	case "HDMV_PGS_SUBTITLE":
+		format = "PGS"
+	case "DVD_SUBTITLE":
+		format = "VobSub"
+	case "SUBRIP":
+		format = "SRT"
+	case "WEBVTT":
+		format = "WebVTT"
+	}
+	parts := []string{}
+	if lang := deref(s.Language); lang != "" {
+		parts = append(parts, languageName(lang))
+	}
+	if s.Forced {
+		parts = append(parts, "forced")
+	}
+	if format != "" {
+		parts = append(parts, format)
+	}
+	label := strings.TrimSpace(strings.Join(parts, " ") + " subtitles")
+	if s.Delivery == "burn_in" {
+		label += " (burned in)"
+	}
+	return titleCase(label)
+}
+
+// languageName names the common ISO 639 codes; others stay as codes.
+func languageName(code string) string {
+	names := map[string]string{
+		"en": "English", "eng": "English", "es": "Spanish", "spa": "Spanish", "fr": "French", "fre": "French", "fra": "French",
+		"de": "German", "ger": "German", "deu": "German", "it": "Italian", "ita": "Italian", "pt": "Portuguese", "por": "Portuguese",
+		"ja": "Japanese", "jpn": "Japanese", "ko": "Korean", "kor": "Korean", "zh": "Chinese", "chi": "Chinese", "zho": "Chinese",
+		"nl": "Dutch", "dut": "Dutch", "nld": "Dutch", "sv": "Swedish", "swe": "Swedish", "ru": "Russian", "rus": "Russian",
+	}
+	if n, ok := names[strings.ToLower(code)]; ok {
+		return n
+	}
+	return code
 }
 
 // historyMethod reads the play method off a history entry, which has no
@@ -347,6 +537,7 @@ func (pb playback) vars() map[string]string {
 		"position":      clock(pb.Position),
 		"duration":      clock(pb.Duration),
 		"end_reason":    endReasonLabel(pb.EndReason),
+		"subtitles":     pb.Subtitles,
 	}
 	v["transcode_reasons"] = ""
 	if pb.Method != "direct" {

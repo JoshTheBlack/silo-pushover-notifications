@@ -37,16 +37,19 @@ var openAPIJSON []byte
 
 // Plugin holds the state shared by the runtime, event and HTTP servers.
 type Plugin struct {
-	logger   *slog.Logger
-	store    *profileStore
-	admins   *adminStore
-	watch    *watchStore  // live sessions, noise control and limit marks
-	seen     *seenStore   // known devices and addresses per account
-	health   *healthStore // the health check's result and what admins were told
-	quota    *quotaStore  // Pushover's monthly quota per application token
-	pushover *pushoverClient
-	silo     *siloClient
-	fetch    *http.Client // poster downloads
+	logger *slog.Logger
+	store  *profileStore
+	admins *adminStore
+	watch  *watchStore  // live sessions, noise control and limit marks
+	seen   *seenStore   // known devices and addresses per account
+	health *healthStore // the health check's result and what admins were told
+	// watchServer is where the server watch task last saw the request queue,
+	// problem reports and library.
+	watchServer *watchServerStore
+	quota       *quotaStore // Pushover's monthly quota per application token
+	pushover    *pushoverClient
+	silo        *siloClient
+	fetch       *http.Client // poster downloads
 	// handled records the events already sent or permanently rejected.
 	handled *eventLog
 	// pending holds new episodes waiting to be sent as one group; flushMu keeps
@@ -115,6 +118,7 @@ func newPlugin(logger *slog.Logger, state stateBackend) *Plugin {
 		watch:             newWatchStore(state),
 		seen:              newSeenStore(state),
 		health:            newHealthStore(state),
+		watchServer:       newWatchServerStore(state),
 		quota:             quota,
 		pushover:          pushover,
 		silo:              newSiloClient(),
@@ -255,5 +259,6 @@ func main() {
 	},
 		sdkruntime.WithConfigure(plugin.configure),
 		sdkruntime.WithConfigurationChecks(&checkServer{plugin: plugin}),
+		sdkruntime.WithNotificationChannel(&channelServer{plugin: plugin}),
 	)
 }

@@ -8,11 +8,11 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
+	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/httproute"
 )
 
 type routesServer struct {
@@ -45,7 +45,7 @@ func serveIndex(req *pluginv1.HandleHTTPRequest) *pluginv1.HandleHTTPResponse {
 // servePage returns an HTML page, pre-set to the viewer's Silo theme.
 func servePage(req *pluginv1.HandleHTTPRequest, html []byte) *pluginv1.HandleHTTPResponse {
 	theme := "auto"
-	if t := strings.ToLower(header(req, "X-Silo-Theme")); t != "" {
+	if t := strings.ToLower(header(req, httproute.HeaderTheme)); t != "" {
 		theme = "dark"
 		if strings.Contains(t, "light") {
 			theme = "light"
@@ -112,15 +112,16 @@ const adminFormPath = "Admin > Plugins > Pushover Notifications"
 // belongs to the account (PIN included), and is the only way in, so the
 // headers can be trusted.
 func (p *Plugin) resolveViewer(ctx context.Context, req *pluginv1.HandleHTTPRequest) (*viewer, *apiError) {
-	userID, _ := strconv.Atoi(header(req, "X-Silo-User-Id"))
-	if userID <= 0 {
+	who, ok := httproute.ViewerOf(req)
+	if !ok {
 		return nil, apiErr(http.StatusUnauthorized, "unauthenticated", "Your session for this page has expired. Open Pushover from the Silo sidebar again.")
 	}
+	userID := who.UserID
 	v := &viewer{
 		userID:    userID,
-		activeID:  header(req, "X-Silo-Profile-Id"),
-		primary:   header(req, "X-Silo-Profile-Primary") == "true",
-		admin:     header(req, "X-Silo-User-Role") == "admin",
+		activeID:  who.ProfileID,
+		primary:   who.ProfilePrimary,
+		admin:     who.Admin,
 		household: "self",
 	}
 	if v.activeID == "" {
@@ -140,7 +141,7 @@ func (p *Plugin) resolveViewer(ctx context.Context, req *pluginv1.HandleHTTPRequ
 		savedNames[s.ProfileID] = s.ProfileName
 	}
 
-	active := siloProfile{ID: v.activeID, Name: header(req, "X-Silo-Profile-Name")}
+	active := siloProfile{ID: v.activeID, Name: who.ProfileName}
 	if active.Name == "" {
 		active.Name = savedNames[v.activeID]
 	}
@@ -722,14 +723,14 @@ func (p *Plugin) serveAdminAPI(ctx context.Context, req *pluginv1.HandleHTTPRequ
 // resolveAdmin checks that the viewer is an acting admin and that the
 // read-only key works, by looking up the viewer's own account with it.
 func (p *Plugin) resolveAdmin(ctx context.Context, req *pluginv1.HandleHTTPRequest) (*adminViewer, *apiError) {
-	userID, _ := strconv.Atoi(header(req, "X-Silo-User-Id"))
-	if userID <= 0 {
+	who, ok := httproute.ViewerOf(req)
+	if !ok {
 		return nil, apiErr(http.StatusUnauthorized, "unauthenticated", "Your session for this page has expired. Open Pushover from the Silo sidebar again.")
 	}
-	if header(req, "X-Silo-User-Role") != "admin" {
+	if !who.Admin {
 		return nil, apiErr(http.StatusForbidden, "forbidden", "Only a server admin, signed in to their primary profile, can set up admin alerts.")
 	}
-	a := &adminViewer{userID: userID, profileID: header(req, "X-Silo-Profile-Id"), username: header(req, "X-Silo-User-Name")}
+	a := &adminViewer{userID: who.UserID, profileID: who.ProfileID, username: who.UserName}
 	if a.profileID == "" {
 		return nil, apiErr(http.StatusConflict, "no_profile", "Choose a profile in Silo, then open Pushover from the sidebar again.")
 	}
@@ -742,14 +743,14 @@ func (p *Plugin) resolveAdmin(ctx context.Context, req *pluginv1.HandleHTTPReque
 		return nil, apiErr(http.StatusServiceUnavailable, "host_unavailable", "The plugin is still starting. Try again in a moment.")
 	}
 	a.base = strings.TrimRight(info.InternalBaseURL, "/")
-	user, err := p.silo.User(ctx, a.base, a.key, userID)
+	user, err := p.silo.User(ctx, a.base, a.key, a.userID)
 	switch {
 	case errors.Is(err, errSiloKeyRejected), errors.Is(err, errSiloKeyScope):
 		return nil, monitorKeyProblem(err)
 	case errors.Is(err, errSiloUserNotFound), err == nil && !user.isAdmin():
 		return nil, apiErr(http.StatusForbidden, "forbidden", "Silo doesn't list your account as an enabled admin, so you can't set up admin alerts.")
 	case err != nil:
-		p.logger.Warn("could not check the admin's account with the read-only Silo key", "user_id", userID, "error", err)
+		p.logger.Warn("could not check the admin's account with the read-only Silo key", "user_id", a.userID, "error", err)
 		return nil, apiErr(http.StatusBadGateway, "silo_unavailable", "Couldn't reach Silo to check the read-only key. Reload the page to try again.")
 	}
 	if a.username == "" {
@@ -967,12 +968,7 @@ func storeError(p *Plugin, err error) *pluginv1.HandleHTTPResponse {
 }
 
 func header(req *pluginv1.HandleHTTPRequest, name string) string {
-	for k, v := range req.GetHeaders() {
-		if strings.EqualFold(k, name) {
-			return strings.TrimSpace(v)
-		}
-	}
-	return ""
+	return httproute.Header(req, name)
 }
 
 func jsonResponse(status int, v any) *pluginv1.HandleHTTPResponse {

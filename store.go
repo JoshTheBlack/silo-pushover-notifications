@@ -11,6 +11,7 @@ import (
 	"hash/fnv"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -111,6 +112,12 @@ func (s *ProfileSettings) groupWindow() time.Duration {
 	return time.Duration(min(s.GroupMinutes, maxGroupMinutes)) * time.Minute
 }
 
+// ownedBy reports whether the settings belong to the Silo account userID (a
+// string, as events carry it). An unknown account on either side matches.
+func (s *ProfileSettings) ownedBy(userID string) bool {
+	return userID == "" || s.UserID == 0 || strconv.Itoa(s.UserID) == userID
+}
+
 // priorityAt is the priority a notification goes out with at the given time,
 // after the profile's quiet hours.
 func (s *ProfileSettings) priorityAt(priority int, at time.Time) int {
@@ -145,6 +152,17 @@ func (hostStateBackend) Write(ctx context.Context, key string, value []byte) err
 		return errHostUnavailable
 	}
 	return h.WriteInstanceState(ctx, key, value)
+}
+
+// Update changes key only if no other process wrote it since it was read
+// (the host's versioned state). A host without versions answers
+// ErrInstanceStateUnversioned and updateState falls back to a plain write.
+func (hostStateBackend) Update(ctx context.Context, key string, update func(current []byte, found bool) ([]byte, error)) error {
+	h := sdkruntime.Host()
+	if h == nil {
+		return errHostUnavailable
+	}
+	return h.UpdateInstanceState(ctx, key, update)
 }
 
 // profileStore caches every profile's settings in memory and persists them to
@@ -358,24 +376,29 @@ func (s *profileStore) mutate(ctx context.Context, profileID string, next *Profi
 	defer s.loadMu.Unlock()
 
 	key := bucketKey(profileID)
-	bucket, err := s.readBucket(ctx, key)
+	var bucket map[string]*ProfileSettings
+	err := updateState(ctx, s.state, key, func(raw []byte, found bool) ([]byte, error) {
+		bucket = map[string]*ProfileSettings{}
+		if found {
+			if err := json.Unmarshal(raw, &bucket); err != nil {
+				return nil, fmt.Errorf("decode settings bucket %s: %w", key, err)
+			}
+		}
+		if next == nil {
+			delete(bucket, profileID)
+		} else {
+			bucket[profileID] = next
+		}
+		out, err := json.Marshal(bucket)
+		if err != nil {
+			return nil, err
+		}
+		if len(out) > runtimehost.MaxInstanceStateValueBytes {
+			return nil, errors.New("too many profiles are configured to store another one")
+		}
+		return out, nil
+	})
 	if err != nil {
-		return err
-	}
-	if next == nil {
-		delete(bucket, profileID)
-	} else {
-		bucket[profileID] = next
-	}
-
-	raw, err := json.Marshal(bucket)
-	if err != nil {
-		return err
-	}
-	if len(raw) > runtimehost.MaxInstanceStateValueBytes {
-		return errors.New("too many profiles are configured to store another one")
-	}
-	if err := s.state.Write(ctx, key, raw); err != nil {
 		return err
 	}
 
@@ -508,29 +531,67 @@ func (l *eventLog) RecordMany(ctx context.Context, ids []string) error {
 	defer l.mu.Unlock()
 	var firstErr error
 	for key, entries := range byKey {
-		stored, err := l.read(ctx, key)
-		if err != nil {
-			firstErr = cmp.Or(firstErr, err)
-			continue
-		}
-		changed := false
-		for _, entry := range entries {
-			if !slices.Contains(stored, entry) {
-				stored, changed = append(stored, entry), true
+		err := updateState(ctx, l.state, key, func(raw []byte, found bool) ([]byte, error) {
+			var stored []string
+			if found && json.Unmarshal(raw, &stored) != nil {
+				stored = nil // a damaged bucket only costs dedupe for its IDs
 			}
-		}
-		if !changed {
-			continue
-		}
-		if len(stored) > eventLogPerBucket {
-			stored = stored[len(stored)-eventLogPerBucket:]
-		}
-		ids := eventIDList(stored)
-		raw, err := encodeCapped(&ids)
-		if err == nil {
-			err = l.state.Write(ctx, key, raw)
-		}
+			changed := false
+			for _, entry := range entries {
+				if !slices.Contains(stored, entry) {
+					stored, changed = append(stored, entry), true
+				}
+			}
+			if !changed {
+				return nil, errStateUnchanged
+			}
+			if len(stored) > eventLogPerBucket {
+				stored = stored[len(stored)-eventLogPerBucket:]
+			}
+			ids := eventIDList(stored)
+			return encodeCapped(&ids)
+		})
 		firstErr = cmp.Or(firstErr, err)
 	}
 	return firstErr
+}
+
+// errStateUnchanged, returned by an updateState function, skips the write.
+var errStateUnchanged = errors.New("state unchanged")
+
+// stateUpdater is a backend that can change a key only if nobody else wrote
+// it since it was read.
+type stateUpdater interface {
+	Update(ctx context.Context, key string, update func(current []byte, found bool) ([]byte, error)) error
+}
+
+// updateState reads key, passes its value to update and writes the result.
+// Where the host keeps state versions (SDK v0.33 and later), the write only
+// lands if no other API server's plugin process wrote the key in between, and
+// update runs again on a conflict, so it must be safe to repeat. Elsewhere it
+// is a plain read and write. update returns errStateUnchanged to write
+// nothing.
+func updateState(ctx context.Context, s stateBackend, key string, update func(current []byte, found bool) ([]byte, error)) error {
+	var err error
+	if u, ok := s.(stateUpdater); ok {
+		err = u.Update(ctx, key, update)
+		if !errors.Is(err, runtimehost.ErrInstanceStateUnversioned) {
+			if errors.Is(err, errStateUnchanged) {
+				return nil
+			}
+			return err
+		}
+	}
+	raw, found, err := s.Read(ctx, key)
+	if err != nil {
+		return err
+	}
+	next, err := update(raw, found)
+	if errors.Is(err, errStateUnchanged) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return s.Write(ctx, key, next)
 }

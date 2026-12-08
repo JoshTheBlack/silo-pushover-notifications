@@ -23,8 +23,12 @@ const eventNotificationCreated = "notification.created"
 
 // delivery is the notification.created payload (Silo's DeliveryRowPayload).
 type delivery struct {
-	ID            string          `json:"id"`
-	Type          string          `json:"type"`
+	ID   string `json:"id"`
+	Type string `json:"type"`
+	// UserID is the account that owns the profile. Silo says profile IDs can
+	// repeat across accounts, so a delivery only goes to settings saved by the
+	// same account. Older hosts leave it out.
+	UserID        string          `json:"user_id"`
 	ProfileID     string          `json:"profile_id"`
 	SeriesID      *string         `json:"series_id"`
 	EpisodeID     *string         `json:"episode_id"`
@@ -137,6 +141,10 @@ func (p *Plugin) deliver(ctx context.Context, key string, d delivery) error {
 		return fmt.Errorf("load Pushover settings: %w", err)
 	}
 	if !found || !settings.Enabled || settings.UserKey == "" {
+		return nil
+	}
+	if !settings.ownedBy(d.UserID) {
+		log.Warn("skipping a notification for a profile ID that this plugin's settings hold for another account")
 		return nil
 	}
 	cfg := p.config()

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -218,6 +219,31 @@ type siloNode struct {
 	Enabled         bool       `json:"enabled"`
 	Healthy         bool       `json:"healthy"`
 	LastHealthCheck *time.Time `json:"last_health_check"`
+	// Resources is the sample the node sent with its last health check;
+	// absent when it sent none.
+	Resources *struct {
+		GPU    []json.RawMessage `json:"gpu"`
+		System *struct {
+			Disks []siloDisk `json:"disks"`
+		} `json:"system"`
+		Attribution *siloAttribution `json:"attribution"`
+	} `json:"resources"`
+}
+
+// siloAttribution is the part of AdminResourceAttribution the health check
+// reads: the container's out-of-memory kill count.
+type siloAttribution struct {
+	CgroupMemory *struct {
+		OOMKills *int64 `json:"oom_kills"`
+	} `json:"cgroup_memory"`
+}
+
+// oomKills is the cgroup's out-of-memory kill count, nil when not reported.
+func (a *siloAttribution) oomKills() *int64 {
+	if a == nil || a.CgroupMemory == nil {
+		return nil
+	}
+	return a.CgroupMemory.OOMKills
 }
 
 // NodeSummaries lists Silo's stream nodes (GET /api/v2/admin/nodes/summary,
@@ -297,10 +323,12 @@ type siloResources struct {
 	Available bool `json:"available"`
 	Stale     bool `json:"stale"`
 	System    *struct {
+		CPUPct     *int64     `json:"cpu_pct"`
 		MemUsedMB  int64      `json:"mem_used_mb"`
 		MemTotalMB int64      `json:"mem_total_mb"`
 		Disks      []siloDisk `json:"disks"`
 	} `json:"system"`
+	Attribution *siloAttribution `json:"attribution"`
 }
 
 // SystemResources reads the server's last resource sample
@@ -491,6 +519,261 @@ func (c *siloClient) ContentLibraries(ctx context.Context, baseURL, apiKey, cont
 	c.libs[contentID] = cachedLibraries{ids: ids, at: c.now()}
 	c.mu.Unlock()
 	return ids, nil
+}
+
+// PlaybackHistoryEntry reads one finished play
+// (GET /api/v2/admin/playback-history/{session_id}, allowed by
+// admin:monitor:read): the delivered route facts the session.stopped event
+// leaves out.
+func (c *siloClient) PlaybackHistoryEntry(ctx context.Context, baseURL, apiKey, sessionID string) (*adminHistory, error) {
+	if apiKey == "" {
+		return nil, errSiloKeyMissing
+	}
+	if sessionID == "" {
+		return nil, errors.New("no session ID")
+	}
+	var h adminHistory
+	if err := c.get(ctx, baseURL, apiKey, "/api/v2/admin/playback-history/"+url.PathEscape(sessionID), &h); err != nil {
+		return nil, err
+	}
+	return &h, nil
+}
+
+// siloRequest is one media request in Silo's admin queue (MediaRequest).
+type siloMediaRequest struct {
+	ID                   string    `json:"id"`
+	MediaType            string    `json:"media_type"` // movie or series
+	TMDBID               int64     `json:"tmdb_id"`
+	Title                string    `json:"title"`
+	Year                 int       `json:"year"`
+	Overview             string    `json:"overview"`
+	Status               string    `json:"status"`  // pending, approved, queued, downloading, completed
+	Outcome              string    `json:"outcome"` // active, declined, cancelled, failed
+	State                string    `json:"state"`
+	Source               string    `json:"source"` // direct or watchlist
+	Seasons              []int     `json:"seasons"`
+	IsAnime              bool      `json:"is_anime"`
+	RequestedByUserID    string    `json:"requested_by_user_id"`
+	RequestedByProfileID string    `json:"requested_by_profile_id"`
+	PosterPath           string    `json:"poster_path"`
+	PosterURL            string    `json:"poster_url"`
+	LibraryContentID     string    `json:"library_content_id"`
+	OutcomeReason        string    `json:"outcome_reason"`
+	CreatedAt            time.Time `json:"created_at"`
+	UpdatedAt            time.Time `json:"updated_at"`
+}
+
+// maxRequestPages bounds how many pages of one request listing a run reads.
+const maxRequestPages = 6
+
+// Requests lists the admin request queue, newest first
+// (GET /api/v2/admin/requests, allowed by admin:monitor:read since Silo
+// #4558), with query (view, status, outcome) added. stop is asked after each
+// page and ends the listing early, for a caller that only wants what's new.
+func (c *siloClient) Requests(ctx context.Context, baseURL, apiKey, query string, stop func([]siloMediaRequest) bool) ([]siloMediaRequest, error) {
+	if apiKey == "" {
+		return nil, errSiloKeyMissing
+	}
+	var all []siloMediaRequest
+	cursor := ""
+	for range maxRequestPages {
+		path := "/api/v2/admin/requests?limit=50"
+		if query != "" {
+			path += "&" + query
+		}
+		if cursor != "" {
+			path += "&cursor=" + url.QueryEscape(cursor)
+		}
+		var page struct {
+			Items []siloMediaRequest `json:"items"`
+			Page  *pageInfo          `json:"page"`
+		}
+		if err := c.get(ctx, baseURL, apiKey, path, &page); err != nil {
+			return nil, err
+		}
+		all = append(all, page.Items...)
+		if cursor = page.Page.next(); cursor == "" || (stop != nil && stop(page.Items)) {
+			return all, nil
+		}
+	}
+	return all, nil
+}
+
+// siloRequestEvent is one entry of a request's history (AdminRequestEvent).
+type siloRequestEvent struct {
+	Type          string    `json:"type"`
+	ActorUserID   string    `json:"actor_user_id"`
+	ActorUsername string    `json:"actor_username"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
+// RequestEvents lists a request's history, newest first
+// (GET /api/v2/admin/requests/{id}/events, allowed by admin:monitor:read).
+func (c *siloClient) RequestEvents(ctx context.Context, baseURL, apiKey, id string) ([]siloRequestEvent, error) {
+	if apiKey == "" {
+		return nil, errSiloKeyMissing
+	}
+	var body struct {
+		Items []siloRequestEvent `json:"items"`
+	}
+	if err := c.get(ctx, baseURL, apiKey, "/api/v2/admin/requests/"+url.PathEscape(id)+"/events", &body); err != nil {
+		return nil, err
+	}
+	return body.Items, nil
+}
+
+// siloRequestCounts is AdminRequestCounts.
+type siloRequestCounts struct {
+	RequestsEnabled bool  `json:"requests_enabled"`
+	NeedsApproval   int64 `json:"needs_approval"`
+	InProgress      int64 `json:"in_progress"`
+	Failed          int64 `json:"failed"`
+	Done            int64 `json:"done"`
+}
+
+// RequestCounts counts the requests in each queue view
+// (GET /api/v2/admin/requests/counts, allowed by admin:monitor:read).
+func (c *siloClient) RequestCounts(ctx context.Context, baseURL, apiKey string) (*siloRequestCounts, error) {
+	if apiKey == "" {
+		return nil, errSiloKeyMissing
+	}
+	var counts siloRequestCounts
+	if err := c.get(ctx, baseURL, apiKey, "/api/v2/admin/requests/counts", &counts); err != nil {
+		return nil, err
+	}
+	return &counts, nil
+}
+
+// siloIssueCounts is AdminIssueCounts. A monitoring key can read only these
+// counts: the issue queue holds reporters' own words.
+type siloIssueCounts struct {
+	Enabled   bool  `json:"enabled"`
+	Open      int64 `json:"open"`
+	Resolved  int64 `json:"resolved"`
+	Dismissed int64 `json:"dismissed"`
+}
+
+// IssueCounts counts reported problems by status
+// (GET /api/v2/admin/issues/counts, allowed by admin:monitor:read).
+func (c *siloClient) IssueCounts(ctx context.Context, baseURL, apiKey string) (*siloIssueCounts, error) {
+	if apiKey == "" {
+		return nil, errSiloKeyMissing
+	}
+	var counts siloIssueCounts
+	if err := c.get(ctx, baseURL, apiKey, "/api/v2/admin/issues/counts", &counts); err != nil {
+		return nil, err
+	}
+	return &counts, nil
+}
+
+// siloCatalogItem is the part of AdminCatalogItem the recently-added alert
+// reads.
+type siloCatalogItem struct {
+	ContentID     string    `json:"content_id"`
+	Type          string    `json:"type"` // movie, series or episode
+	Title         string    `json:"title"`
+	Year          int       `json:"year"`
+	SeriesID      string    `json:"series_id"`
+	SeriesTitle   string    `json:"series_title"`
+	SeasonNumber  *int      `json:"season_number"`
+	EpisodeNumber *int      `json:"episode_number"`
+	LibraryIDs    []string  `json:"library_ids"`
+	AddedAt       time.Time `json:"added_at"`
+	PosterURL     string    `json:"poster_url"`
+}
+
+// maxAddedItems bounds how many new catalog items one run reads.
+const maxAddedItems = 1000
+
+// AddedSince lists the catalog items added at or after since
+// (GET /api/v2/admin/catalog/items?added_after=, allowed by
+// admin:monitor:read), following the pages up to maxAddedItems. more is true
+// when there were more than that.
+func (c *siloClient) AddedSince(ctx context.Context, baseURL, apiKey string, since time.Time) (items []siloCatalogItem, more bool, err error) {
+	if apiKey == "" {
+		return nil, false, errSiloKeyMissing
+	}
+	cursor := ""
+	for len(items) < maxAddedItems {
+		path := "/api/v2/admin/catalog/items?limit=200&added_after=" + url.QueryEscape(since.UTC().Format(time.RFC3339Nano))
+		if cursor != "" {
+			path += "&cursor=" + url.QueryEscape(cursor)
+		}
+		var page struct {
+			Items []siloCatalogItem `json:"items"`
+			Page  *pageInfo         `json:"page"`
+		}
+		if err := c.get(ctx, baseURL, apiKey, path, &page); err != nil {
+			return nil, false, err
+		}
+		items = append(items, page.Items...)
+		if cursor = page.Page.next(); cursor == "" {
+			return items, false, nil
+		}
+	}
+	return items, true, nil
+}
+
+// siloInsights is the part of AdminInsightsActivity the digest reads.
+type siloInsights struct {
+	Summary struct {
+		PeakConcurrentStreams int64      `json:"peak_concurrent_streams"`
+		PeakConcurrentAt      *time.Time `json:"peak_concurrent_at"`
+		Movies                int64      `json:"movies"`
+		Episodes              int64      `json:"episodes"`
+		UniqueAccounts        int64      `json:"unique_accounts"`
+	} `json:"summary"`
+	Heatmap []struct {
+		DayOfWeek    int   `json:"day_of_week"` // 0 = Monday
+		Hour         int   `json:"hour"`
+		Plays        int64 `json:"plays"`
+		WatchSeconds int64 `json:"watch_seconds"`
+	} `json:"heatmap"`
+}
+
+// InsightsWeek reads the last 7 days' activity in a time zone
+// (GET /api/v2/admin/insights/activity?range=7d, allowed by
+// admin:monitor:read).
+func (c *siloClient) InsightsWeek(ctx context.Context, baseURL, apiKey, tz string) (*siloInsights, error) {
+	if apiKey == "" {
+		return nil, errSiloKeyMissing
+	}
+	var out siloInsights
+	path := "/api/v2/admin/insights/activity?range=7d&tz=" + url.QueryEscape(cmp.Or(tz, "UTC"))
+	if err := c.get(ctx, baseURL, apiKey, path, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// Image downloads an image from one of Silo's own routes with the key (a
+// request's poster needs it), for attaching to a push. Failures mean no image.
+func (c *siloClient) Image(ctx context.Context, baseURL, apiKey, path string) ([]byte, string) {
+	if apiKey == "" || baseURL == "" || !strings.HasPrefix(path, "/") {
+		return nil, ""
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+path, nil)
+	if err != nil {
+		return nil, ""
+	}
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Accept", "image/*")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, ""
+	}
+	defer resp.Body.Close()
+	contentType := resp.Header.Get("Content-Type")
+	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(contentType, "image/") {
+		return nil, ""
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxAttachment+1))
+	if err != nil || len(data) > maxAttachment {
+		return nil, ""
+	}
+	return data, contentType
 }
 
 func isNotFound(err error) bool {
